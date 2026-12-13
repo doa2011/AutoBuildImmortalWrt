@@ -22,7 +22,7 @@ PREFIX = "/cgi-bin/luci/"
 REPORT = Path("report")
 PKG = re.compile(r"luci-app-[a-zA-Z0-9.+_-]+")
 METADATA = re.compile(r"/(?:usr/share/luci/menu\.d/[a-zA-Z0-9.+_/-]+\.json|usr/lib/lua/luci/controller/[a-zA-Z0-9.+_/-]+\.lua)")
-ROUTE = re.compile(r"admin(?:/[a-zA-Z0-9_.-]+){2,}")
+ROUTE = re.compile(r"admin(?:/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+")
 SAFE_ACTIONS = {"view", "cbi", "template", "form"}
 # These are not setting forms, even though they have authenticated menus.
 NO_SETTING_FORM = {
@@ -30,6 +30,9 @@ NO_SETTING_FORM = {
     "luci-app-filemanager": "Filesystem action page; no app configuration form.",
     "luci-app-package-manager": "Package action page; package installation/removal not tested.",
     "luci-app-store": "Package action page; package installation/removal not tested.",
+    "luci-app-partexp": "Disk expansion is an action, not a safe configuration save.",
+    "luci-app-diskman": "Disk/partition operations are not a safe save fixture.",
+
 }
 # Only these audited, synthetic values are mutated. A staged LuCI save is
 # distinct from Apply and independent committed-file readback.
@@ -39,7 +42,59 @@ CASES = {
     "luci-app-turboacc": ("admin/network/turboacc", "turboacc", "config", "enabled", "flag", "staged"),
     "luci-app-dockerman": ("admin/services/dockerman/configuration", "dockerd", "globals", "ps_flags", "text", "commit"),
 }
-PRIORITY = ("luci-app-softether4-admin", "luci-app-immortal-release", *CASES)
+# These fixtures were audited against the same actual 25.12.2 rootfs. Values
+# are intentionally non-secret, and committed service cases require the
+# matching daemon to remain disabled. Other cases exercise Save, never Apply.
+CASES.update({
+    "luci-app-adguardhome": ("admin/services/adguardhome", "adguardhome", "config", "verbose", "flag", "commit", None, ("config", "enabled", "0")),
+    "luci-app-argon-config": ("admin/system/argon-config", "argon", "@global[0]", "blur", "text", "commit", ("6", "7"), None),
+    "luci-app-arpbind": ("admin/network/arpbind", "arpbind", "@arpbind[0]", "enabled", "flag", "staged", None, None),
+    "luci-app-bandix": ("admin/network/bandix/settings", "bandix", "general", "port", "text", "staged", ("8687", "8688"), None),
+    "luci-app-banip": ("admin/services/banip/overview", "banip", "global", "ban_debug", "flag", "staged", None, None),
+    "luci-app-ddns": ("admin/services/ddns", "ddns", "global", "ddns_loglines", "text", "staged", ("251", "252"), None),
+    "luci-app-dufs": ("admin/services/dufs", "dufs", "config", "render_index", "flag", "commit", None, ("config", "enabled", "0")),
+    "luci-app-lucky": ("admin/services/lucky/config", "lucky", "lucky", "delay", "text", "staged", ("8", "9"), ("lucky", "enabled", "0")),
+    "luci-app-mosdns": ("admin/services/mosdns/basic", "mosdns", "config", "cache_size", "text", "staged", ("4097", "4098"), ("config", "enabled", "0")),
+    "luci-app-mwan3": ("admin/network/mwan3/globals", "mwan3", "globals", "logging", "flag", "staged", None, None),
+    "luci-app-rtp2httpd": ("admin/services/rtp2httpd", "rtp2httpd", "@instance[0]", "maxclients", "text", "commit", ("17", "18"), ("@instance[0]", "enabled", "0")),
+    "luci-app-rustdesk-server": ("admin/services/rustdesk-server", "rustdesk-server", "hbbs", "always_use_relay", "flag", "staged", None, ("hbbs", "enabled", "0")),
+    "luci-app-samba4": ("admin/nas/samba4", "samba4", "@samba[0]", "description", "text", "staged", ("LuCI CI fixture A", "LuCI CI fixture B"), None),
+    "luci-app-ttyd": ("admin/system/ttyd/config", "ttyd", "@ttyd[0]", "max_clients", "text", "staged", ("4", "5"), None),
+    "luci-app-udpxy": ("admin/services/udpxy", "udpxy", "@udpxy[0]", "verbose", "flag", "commit", None, ("@udpxy[0]", "disabled", "1")),
+    "luci-app-uhttpd": ("admin/services/uhttpd", "uhttpd", "main", "script_timeout", "text", "staged", ("61", "62"), None),
+    "luci-app-upnp": ("admin/services/upnp", "upnpd", "config", "log_output", "flag", "commit", None, ("config", "enabled", "0")),
+    "luci-app-zerotier": ("admin/vpn/zerotier/config", "zerotier", "global", "port", "text", "staged", ("9994", "9995"), ("global", "enabled", "0")),
+})
+# App front doors checked against this image's exported menu files/controllers.
+# Only one authenticated landing page is required; detail views often need an
+# object ID and must not be guessed or executed as getters.
+LANDING = {
+    "luci-app-banip": "admin/services/banip/overview",
+    "luci-app-bandix": "admin/network/bandix/index",
+    "luci-app-diskman": "admin/system/diskman/disks",
+    "luci-app-dockerman": "admin/services/dockerman/overview",
+    "luci-app-firewall": "admin/network/firewall/zones",
+    "luci-app-mwan3": "admin/network/mwan3/globals",
+    "luci-app-passwall": "admin/services/passwall/settings",
+    "luci-app-quickstart": "admin/quickstart",
+    "luci-app-store": "admin/store/pages",
+    "luci-app-ssr-plus": "admin/services/shadowsocksr/client",
+    "luci-app-ttyd": "admin/system/ttyd/config",
+}
+PRIORITY = (
+    "luci-app-softether4-admin", "luci-app-immortal-release",
+    "luci-app-advancedplus", "luci-app-gecoosac", "luci-app-turboacc", "luci-app-dockerman",
+)
+NOT_TESTED = {
+    "luci-app-firewall": "Firewall policy defaults deliberately not mutated, even as a staged change.",
+    "luci-app-https-dns-proxy": "No render-independent setting audited; upstream resolvers and DNS redirection are off-limits to this fixture.",
+    "luci-app-passwall": "Proxy profile and interception policies deliberately not changed.",
+    "luci-app-quickstart": "Router setup and storage wizard actions deliberately not run.",
+    "luci-app-ssr-plus": "Proxy profile, subscriptions and service controls deliberately not changed.",
+    "luci-app-syncdial": "WAN dial/network settings deliberately not changed.",
+    "luci-app-vlmcsd": "No inert settings fixture; activation, external access and service startup not exercised.",
+    "luci-app-wol": "No safe fixture; actual magic packet and host changes were not tested.",
+}
 
 
 def manifest_packages(path):
@@ -85,8 +140,17 @@ def find_routes(files):
                     routes.add(route)
         else:
             for m in re.finditer(r"""\bentry\s*\(\s*\{([^}]+)\}\s*,\s*(?:view|cbi|template|form)\s*\(""", data, re.S):
-                route = "/".join(re.findall(r"""['"]([a-zA-Z0-9_.-]+)['"]""", m[1]))
-                if safe_route(route):
+                tokens = [v.strip() for v in m[1].split(",")]
+                names = []
+                for token in tokens:
+                    field = re.fullmatch(r"""(['"])([a-zA-Z0-9_.-]+)\1""", token)
+                    if field:
+                        names.append(field[2])
+                    elif path.endswith("/passwall.lua") and token == "appname":
+                        names.append("passwall")
+                    else:
+                        break
+                if len(names) == len(tokens) and safe_route(route := "/".join(names)):
                     routes.add(route)
     return sorted(routes, key=lambda x: (x.count("/"), x))
 
@@ -153,6 +217,10 @@ class BrowserChecks:
                 return {"status": "FAIL", "reason": f"Page HTTP status {resp.status if resp else 'none'}"}
             if page.locator('input[name="luci_password"]').count():
                 return {"status": "FAIL", "reason": "Returned login instead of the authenticated app."}
+            expected_path = (PREFIX + route).rstrip("/")
+            actual_path = urlsplit(page.url).path.rstrip("/")
+            if actual_path != expected_path and not actual_path.startswith(expected_path + "/"):
+                return {"status": "FAIL", "reason": "Redirected outside the app (" + actual_path[:180] + ")."}
             content = page.locator("#view, #maincontent, main, #maincontent-system").first
             content.wait_for(state="visible", timeout=11000)
             page.wait_for_function("""() => {
@@ -180,9 +248,15 @@ class BrowserChecks:
 
     def fixture_value(self, config, section, option):
         fld = shlex.quote(f"{config}.{section}.{option}")
-        # Read from /etc/config without LuCI session's savedir. The CLI's
-        # normal system-wide pending dir is empty on this disposable fixture.
-        out = self.g.command(f"printf '\\n__LCI_VALUE__%s\\n' \"$(uci -q get {fld} || true)\"")
+        # Isolate the on-disk package from browser session deltas.
+        # Only the named sample field is emitted to the serial report.
+        cmd = (
+            f'dir="$(mktemp -d /tmp/luci-readback.XXXXXX)" || exit 1; '
+            f'trap \'rm -f "$dir/{config}"; rmdir "$dir"\' EXIT; '
+            f'cp -p /etc/config/{config} "$dir"/ || exit 1; '
+            f'printf "\\n__LCI_VALUE__%s\\n" "$(uci -q -c "$dir" -P "$dir" get {fld} || true)"; '
+        )
+        out = self.g.command(cmd)
         m = re.search(r"^__LCI_VALUE__(.*)$", out, re.M)
         if not m:
             raise RuntimeError("Failed to parse committed sample setting.")
@@ -212,18 +286,31 @@ class BrowserChecks:
             self.g.command("/etc/init.d/softethervpnserver disable", timeout=10)
 
     def form(self, page, case):
-        route, config, section, option, typ, mode = case
-        if config == "gecoosac" and self.fixture_value(config, section, "enabled") != "0":
-            return {"status": "NOT TESTED", "reason": "Gecoosac is not disabled in this fixture."}
+        route, config, section, option, typ, mode = case[:6]
+        sample, guard = case[6:] if len(case) > 6 else (None, None)
+        if config == "gecoosac":
+            guard = (section, "enabled", "0")
+        if guard is not None and self.fixture_value(config, guard[0], guard[1]) != guard[2]:
+            return {"status": "NOT TESTED", "reason": "Required safe, disabled fixture state was not observed."}
         before = self.fixture_value(config, section, option)
         oldfile = f"/tmp/luci-fixture-original-{config}"
         path = f"/etc/config/{config}"
         self.g.command(f"cp -p {path} {oldfile}", timeout=10)
-        field_selector = f'[id^="cbid.{config}."][id$=".{option}"]'
-        tag = 'input[type="checkbox"]' if typ == 'flag' else 'input[type="text"]'
+        field_selector = ",".join(
+            f'[{attr}^="{prefix}cbid.{config}."][{attr}$=".{option}"]'
+            for attr, prefix in (("id", ""), ("id", "widget."), ("data-widget-id", "widget."))
+        )
+        tag = 'input[type="checkbox"]' if typ == 'flag' else 'input:not([type="hidden"]):not([type="password"])'
         def field():
-            x = page.locator(f"{tag}:is({field_selector}),{field_selector} {tag}").first
-            x.wait_for(state="visible", timeout=9000)
+            x = page.locator(f"{tag}:is({field_selector}), :is({field_selector}) {tag}").first
+            x.wait_for(state="attached", timeout=8000)
+            if not x.is_visible():
+                tab = x.evaluate("""el => el.closest('[data-tab]')?.dataset.tab || null""")
+                if tab and re.fullmatch(r"[a-zA-Z0-9_-]+", tab):
+                    link = page.locator(f'li[data-tab="{tab}"] a, a[data-tab="{tab}"]').first
+                    if link.is_visible():
+                        link.click(timeout=2000)
+            x.wait_for(state="visible", timeout=5000)
             return x
         def inspect():
             x = field()
@@ -236,14 +323,19 @@ class BrowserChecks:
                 x.fill(value)
         def save():
             name = re.compile(r"^\s*(Save\s*(?:&|and)\s*Apply|保存并应用|保存并套用)\s*$" if mode == "commit" else r"^\s*(Save|保存|儲存)\s*$", re.I)
+            if config == "argon":
+                name = re.compile(r"^(Save current settings|保存当前设置|保存目前設定)$", re.I)
             page.get_by_role("button", name=name).first.click(timeout=8000)
             page.wait_for_timeout(500)
             # New LuCI applies via confirm RPC; wait for the real write below.
-        original = inspect()
-        if config == "turboacc" and original != "0":
-            return {"status": "NOT TESTED", "reason": "TurboACC is not disabled in this fixture."}
-        value = ("0" if original == "1" else "1") if typ == "flag" else ("-w" if original == "-ww" else "-ww")
         try:
+            original = inspect()
+            if config == "turboacc" and original != "0":
+                return {"status": "NOT TESTED", "reason": "TurboACC is not disabled in this fixture."}
+            if typ == "flag":
+                value = "0" if original == "1" else "1"
+            else:
+                value = next(x for x in (sample or ("-ww", "-w")) if x != original)
             set_field(value)
             save()
             if mode == "commit":
@@ -259,9 +351,9 @@ class BrowserChecks:
             save()
             if self.open(page, route)["status"] != "PASS" or inspect() != original:
                 raise RuntimeError("Original value did not survive fixture restoration.")
-            return [{"status": "PASS", "mode": mode, "field": f"{config}.{option}",
-                     "reason": "GUI Save & Apply, independent UCI readback, reopened and restored sample field." if mode == "commit" else
-                     "GUI Save, reopened staged value and restored; not Apply or persistent reboot."}][0]
+            return {"status": "PASS", "mode": mode, "field": f"{config}.{option}",
+                    "reason": "GUI Save & Apply, independent UCI readback, reopened and restored sample field." if mode == "commit" else
+                    "GUI Save, reopened staged value and restored; not Apply or persistent reboot."}
         finally:
             self.g.command(f"uci -q revert {config} || true; cp -p {oldfile} {path}; rm -f {oldfile}", timeout=10)
             # Neither the appliance nor its config is kept after this virtual fixture.
@@ -276,7 +368,9 @@ class BrowserChecks:
             if pkg not in actual:
                 out["open"] = {"status": "FAIL", "reason": "Manifest package is missing from the booted guest."}
             else:
-                routes = find_routes(files[pkg])
+                candidates = find_routes(files[pkg])
+                out["owned_route_candidates"] = candidates
+                routes = [LANDING[pkg]] if pkg in LANDING else candidates[:1]
                 if not routes:
                     out["open"] = {"status": "NOT TESTED", "reason": "No safe statically discoverable app route: manual check required."}
                 else:
@@ -289,7 +383,7 @@ class BrowserChecks:
                     failed = [p for p in out["pages"] if p["status"] != "PASS"]
                     out["open"] = {"status": "FAIL" if failed else "PASS",
                                    "reason": f"{len(out['pages']) - len(failed)}/{len(out['pages'])} visible route checks passed."}
-            out["save"] = {"status": "NOT TESTED", "reason": "No audited safe per-app setting fixture for this app."}
+            out["save"] = {"status": "NOT TESTED", "reason": NOT_TESTED.get(pkg, "No audited safe per-app setting fixture for this app.")}
             print(f"{pkg}: open={out['open']['status']}", flush=True)
 
         for out in result["apps"]:
@@ -343,6 +437,8 @@ def main(args, result):
             browser = p.chromium.launch(**options)
             context = browser.new_context(service_workers="block", viewport={"width": 1366, "height": 960})
             context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+            local_ws = f"ws://127.0.0.1:{args.port}/"
+            context.route_web_socket("**/*", lambda ws: ws.connect_to_server() if ws.url.startswith(local_ws) else ws.close())
             page = context.new_page()
             login(page, origin, password)
             page.close()
@@ -364,7 +460,7 @@ def write_result(result):
     ]
     for item in result["apps"]:
         a, b = item.get("open", {}), item.get("save", {})
-        reason = "; ".join((a.get("reason", ""), b.get("reason", ""))).replace("|", "/").replace("\n", " ")
+        reason = "; ".join((a.get("reason", ""), b.get("field", ""), b.get("reason", ""))).replace("|", "/").replace("\n", " ")
         mode = " (" + b["mode"] + ")" if "mode" in b else ""
         rows.append(f"| `{item['package']}` | {a.get('status','NOT TESTED')} | {b.get('status','NOT TESTED')}{mode} | {reason} |")
     if result.get("error"):
