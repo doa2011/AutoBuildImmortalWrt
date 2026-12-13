@@ -265,7 +265,11 @@ class BrowserChecks:
         if not running:
             self.g.command(r'/etc/init.d/quickstart enabled && echo CI_QS_ENABLED || echo CI_QS_DISABLED', timeout=10)
             self.g.command(r'test -S /var/run/quickstart/local.sock && echo CI_QS_SOCKET || echo CI_QS_NO_SOCKET', timeout=10)
-            self.g.command(r"ubus call service list '{\"name\":\"quickstart\"}'; logread -e quickstart | tail -n 8", timeout=10)
+            self.g.command("ubus call service list '{\"name\":\"quickstart\"}'", timeout=10)
+            self.g.command(r"command -v pgrep; pgrep -l -f '[q]uickstart' || :; "
+                           r"pidof quickstart || :; logread -e quickstart | tail -n 8", timeout=10)
+            self.g.command(r"curl -sS -o /dev/null --max-time 3 --unix-socket /var/run/quickstart/local.sock "
+                           r"-w 'CI_QS_LOCAL_HTTP=%{http_code}\n' http://localhost/ || :", timeout=10)
         return running
 
     def open(self, page, route):
@@ -417,7 +421,9 @@ class BrowserChecks:
             x = field()
             if is_arp_combo(x):
                 x.locator(":scope > span.open").click(timeout=4500)
-                custom = x.locator("input.create-item-input")
+                # LuCI keeps an invisible original as well as the displayed
+                # clone after expanding its dropdown. Interact only with the display.
+                custom = x.locator("input.create-item-input:visible")
                 # Ambiguous or absent custom inputs should fail with a
                 # specific diagnostic instead of a generic Playwright Error.
                 if custom.count() != 1:
