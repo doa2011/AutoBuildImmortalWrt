@@ -184,7 +184,7 @@ VPN_CONF = "/usr/libexec/softethervpn/vpn_server.config"
 VPN_INIT = "/etc/init.d/softethervpnserver"
 VPN_HUB = "CIJANUARYHUB"
 VPN_PORT = "45339"
-VPN_CMD = "/usr/libexec/softethervpn/vpncmd"
+VPN_CMD = "/usr/bin/vpncmd"
 EXTRA_UCI = {
     "dhcp_start": ("dhcp.lan.start", "21"),
     "dhcp_limit": ("dhcp.lan.limit", "55"),
@@ -231,22 +231,58 @@ def seed_extra_config(g):
     g.command("test -x /etc/init.d/cron && /etc/init.d/cron disable")
 
 
+def fixture_command(g, argv, out_file, timeout, *, vpn=False):
+    stem = "/tmp/cv" + secrets.token_hex(3)
+    pid, done = stem + ".pid", stem + ".rc"
+    prefix = "printf '\\n\\004' | " if vpn else ""
+    g.command(f"umask 077; ({prefix}{shlex.join(argv)} >{shlex.quote(out_file)} 2>&1 & "
+              f"p=$!; echo $p >{pid}; wait $p; echo $? >{done}) </dev/null >/dev/null 2>&1 &", timeout=15)
+    deadline = time.monotonic() + timeout
+    code = None
+    try:
+        while time.monotonic() < deadline:
+            output = g.command(f'if [ -s {done} ]; then read r < {done}; echo CI_FIXTURE_RC=$r; fi', timeout=15)
+            match = re.search(r"^CI_FIXTURE_RC=(\d+)$", output, re.M)
+            if match:
+                code = int(match[1])
+                break
+            time.sleep(0.5)
+        if code == 0:
+            return
+        if code is None:
+            g.command(f'if [ ! -s {done} ] && [ -s {pid} ]; then read p < {pid}; kill "$p" 2>/dev/null || :; fi')
+        if vpn:
+            qfile = shlex.quote(out_file)
+            diag = g.command(f"grep -Eio 'error code:[[:space:]]*[0-9]+' {qfile} | head -n 3; "
+                             f"if grep -Eqi 'connection.*fail|cannot connect' {qfile}; then echo CI_CONNECTION_FAILED; "
+                             f"elif grep -Eqi 'invalid.*command|unknown.*command' {qfile}; then echo CI_COMMAND_REJECTED; fi")
+            codes = re.findall(r"(?im)^error code:\s*(\d+)\s*$", diag)
+            labels = sorted(set(diag.splitlines()) & {"CI_CONNECTION_FAILED", "CI_COMMAND_REJECTED"})
+            raise RuntimeError(f"SoftEther fixture CLI rc={code}; protocol codes={codes}; diagnostic={labels}")
+        raise RuntimeError(f"SoftEther fixture service command rc={code}")
+    finally:
+        g.command(f"rm -f {pid} {done}", timeout=15)
+
+
+def vpn_fixture(g, args, out_file, timeout=20):
+    fixture_command(g, [VPN_CMD, "127.0.0.1:5555", "/SERVER", *args], out_file, timeout, vpn=True)
+
+
 def seed_vpn_config(g):
     g.command(f"test -x {VPN_INIT} && {VPN_INIT} enable && test -x {VPN_CMD}")
     # rc.common enable creates startup links, not a running process.
     g.command(f"if ! pidof vpnserver >/dev/null; then ({VPN_INIT} start) </dev/null >/tmp/ci-vpn-start 2>&1 & fi")
     vpn_ready(g, required=True)
-    # Ask the real January 4.x server to generate valid config, not a handwritten config stub.
-    # The hub credential below is fake, only used within the disposable offline VM.
+    vpn_fixture(g, ["/CMD", "ServerStatusGet"], "/tmp/ci-vpn-status")
+    # Only synthetic test configuration in this isolated guest.
     payload = rf"HubCreate {VPN_HUB} /PASSWORD:ci-only-fixture-never-deployed\nListenerCreate {VPN_PORT}\n"
-    g.command(
-        "umask 077; printf " + shlex.quote(payload) + " > /tmp/ci-vpn-commands && "
-        f"{VPN_CMD} 127.0.0.1:5555 /SERVER /IN:/tmp/ci-vpn-commands </dev/null >/tmp/ci-vpn-output 2>&1; "
-        "rc=$?; rm -f /tmp/ci-vpn-commands; exit $rc",
-        timeout=40,
-    )
-    # Flush through the stock server's normal stop/start path before reading the backup inventory.
-    g.command(f"{VPN_INIT} stop && {VPN_INIT} start", timeout=55)
+    g.command("umask 077; printf '%b' " + shlex.quote(payload) + " > /tmp/ci-vpn-commands")
+    try:
+        vpn_fixture(g, ["/IN:/tmp/ci-vpn-commands"], "/tmp/ci-vpn-output", timeout=30)
+    finally:
+        g.command("rm -f /tmp/ci-vpn-commands")
+    fixture_command(g, [VPN_INIT, "stop"], "/tmp/ci-vpn-stop", 25)
+    fixture_command(g, [VPN_INIT, "start"], "/tmp/ci-vpn-start", 25)
     vpn_ready(g, required=True)
 
 
@@ -265,15 +301,21 @@ def extra_state(g, *, include_vpn):
     # SoftEther writes runtime timestamps/auxiliary values. Compare supported behavior
     # and known fields, not the raw bytes of a running daemon's configuration.
     ready = vpn_ready(g, required=False) if include_vpn else False
+    hub_live = False
+    if ready:
+        try:
+            vpn_fixture(g, ["/CMD", "HubList"], "/tmp/ci-hublist")
+            hub_live = True
+        except RuntimeError:
+            pass
     probes = {
         "cron_autostart_disabled": "test -x /etc/init.d/cron && ! /etc/init.d/cron enabled",
         "softether_autostart_enabled": f"test -x {VPN_INIT} && {VPN_INIT} enabled",
         "softether_config_present":
             f"test -s {VPN_CONF} && grep -Eq '^[[:space:]]*declare[[:space:]]+{VPN_HUB}[[:space:]]*$' {VPN_CONF}",
         "softether_hub_live":
-            f"{VPN_CMD} 127.0.0.1:5555 /SERVER /CMD HubList </dev/null "
-            f">/tmp/ci-hublist 2>&1 && grep -Eq '(^|[^A-Za-z0-9]){VPN_HUB}([^A-Za-z0-9]|$)' /tmp/ci-hublist"
-            if ready else "false",
+            f"grep -Eq '(^|[^A-Za-z0-9]){VPN_HUB}([^A-Za-z0-9]|$)' /tmp/ci-hublist"
+            if hub_live else "false",
         "softether_listener_live": (
             f"netstat -lnt | grep -Eq ':{VPN_PORT}[[:space:]]'" if ready else "false"),
     }
