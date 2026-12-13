@@ -70,6 +70,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact_id }}
           path: input
+          merge-multiple: true
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ env.SOURCE_RUN_ID }}
