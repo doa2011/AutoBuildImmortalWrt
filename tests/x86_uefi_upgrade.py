@@ -234,7 +234,7 @@ def seed_extra_config(g):
 def seed_vpn_config(g):
     g.command(f"test -x {VPN_INIT} && {VPN_INIT} enable && test -x {VPN_CMD}")
     # rc.common enable creates startup links, not a running process.
-    g.command(f"pidof vpnserver >/dev/null || timeout 15 {VPN_INIT} start </dev/null >/dev/null 2>&1")
+    g.command(f"if ! pidof vpnserver >/dev/null; then ({VPN_INIT} start) </dev/null >/tmp/ci-vpn-start 2>&1 & fi")
     vpn_ready(g, required=True)
     # Ask the real January 4.x server to generate valid config, not a handwritten config stub.
     # The hub credential below is fake, only used within the disposable offline VM.
@@ -251,10 +251,15 @@ def seed_vpn_config(g):
 
 
 def extra_state(g, *, include_vpn):
-    opts = "; ".join(rf'printf "\nCI_SETTING_{key}=%s\n" "$(uci -q get {shlex.quote(path)})"'
-                     for key, (path, _) in EXTRA_UCI.items())
-    out = g.command(opts)
-    pairs = dict(re.findall(r"^CI_SETTING_([a-z_]+)=([^\n]*)$", out, re.M))
+    # Early console transport can truncate a burst of multiple UCI reads.
+    pairs = {}
+    for key, (path, _) in EXTRA_UCI.items():
+        command = rf'printf "\nCI_SETTING_{key}=%s\n" "$(uci -q get {shlex.quote(path)})"'
+        out = g.command(command)
+        match = re.search(r"^CI_SETTING_([a-z_]+)=([^\n]*)$", out, re.M)
+        if match is None or match[1] != key:
+            raise RuntimeError(f"Unparseable UCI fixture field: {key}")
+        pairs[key] = match[2]
     if set(pairs) != set(EXTRA_UCI):
         raise RuntimeError("Unparseable UCI fixture state")
     # SoftEther writes runtime timestamps/auxiliary values. Compare supported behavior
@@ -289,13 +294,13 @@ def assert_native_backup(g, *, include_vpn):
     )
     if include_vpn:
         members += (VPN_CONF.lstrip("/"),)
-    checks = " && ".join(f"grep -Fxq -- {shlex.quote(f)} /tmp/ci-archive-members" for f in members)
-    g.command(
-        "umask 077; sysupgrade --create-backup /tmp/ci-config-backup.tar.gz && "
-        r"tar -tzf /tmp/ci-config-backup.tar.gz | sed -e 's#^\./##' -e 's#^/##' > /tmp/ci-archive-members && "
-        + checks + " && rm -f /tmp/ci-config-backup.tar.gz /tmp/ci-archive-members",
-        timeout=125,
-    )
+    g.command("umask 077; sysupgrade --create-backup /tmp/ci-config-backup.tar.gz", timeout=125)
+    try:
+        g.command(r"tar -tzf /tmp/ci-config-backup.tar.gz | sed -e 's#^\./##' -e 's#^/##' > /tmp/ci-archive-members", timeout=85)
+        for member in members:
+            g.command("grep -Fxq -- " + shlex.quote(member) + " /tmp/ci-archive-members")
+    finally:
+        g.command("rm -f /tmp/ci-config-backup.tar.gz /tmp/ci-archive-members")
     return list(members)
 
 

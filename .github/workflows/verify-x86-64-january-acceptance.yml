@@ -1,0 +1,106 @@
+name: Verify January x86-64 firmware settings
+on:
+  push:
+    branches: [feature/x86-25.12-january-acceptance]
+    paths:
+      - .github/workflows/verify-x86-64-25.12.2-luci-acceptance.yml
+      - tests/**
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: immortalwrt-x86-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SOURCE_RUN_ID: '49131881388'
+  SOURCE_HEAD_SHA: e6884283ce1aef3e0631ccf172f4ad1b50d08df6
+  SOURCE_ARTIFACT: ImmortalWrt-25.12.2-x86-64-EFI-Release-r1-test
+jobs:
+  candidate:
+    outputs:
+      artifact_id: ${{ steps.pin.outputs.artifact_id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Locate exact candidate built in the separate firmware workflow
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for (( attempt=1; attempt<=72; attempt++ )); do
+            run=$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID")
+            jq -e --arg sha "$SOURCE_HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
+              '.head_sha == $sha and .head_repository.full_name == $repo
+                 and .head_branch == "feature/x86-25.12-release-addons"' <<<"$run" >/dev/null
+            # The image artifact can be tested while the original VM job is still running.
+            artifacts=$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts?per_page=30")
+            if jq -e --arg name "$SOURCE_ARTIFACT" \
+              '.artifacts | map(select(.name == $name and .expired == false)) | length == 1' \
+              <<<"$artifacts" >/dev/null; then
+              artifact_id=$(jq -er --arg name "$SOURCE_ARTIFACT" '.artifacts[] | select(.name == $name and .expired == false) | .id' <<<"$artifacts")
+              [[ $artifact_id =~ ^[0-9]+$ ]]
+              printf 'artifact_id=%s\n' "$artifact_id" >>"$GITHUB_OUTPUT"
+              jq -r --arg name "$SOURCE_ARTIFACT" '.artifacts[] | select(.name == $name and .expired == false) | [.name,.id,.digest] | @tsv' <<<"$artifacts"
+              exit 0
+            fi
+            if [[ $(jq -r '.status' <<<"$run") == completed ]]; then
+              echo "::error::The pinned firmware run ended without the required image artifact"
+              exit 1
+            fi
+            sleep 25
+          done
+          echo "::error::Timed out waiting for the pinned candidate APK-bearing firmware image"
+          exit 1
+
+  verify:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [january]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact_id }}
+          path: input
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+      - name: Install isolated VM dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools
+      - name: Prepare scenario disk and verify firmware checksums
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: bash tests/prepare_x86_acceptance.sh "$SCENARIO"
+      - name: Install browser runner for LuCI
+        if: matrix.scenario == 'luci'
+        run: |
+          python3 -m venv .luci-test
+          .luci-test/bin/pip install --disable-pip-version-check 'playwright==1.59.0'
+          .luci-test/bin/python -m playwright install --with-deps chromium
+      - name: Exercise LuCI routes and safe configuration persistence
+        if: matrix.scenario == 'luci'
+        run: .luci-test/bin/python -u tests/x86_luci_browser.py --manifest input/immortalwrt-25.12.2-x86-64-generic.manifest
+      - name: Upgrade the exact January firmware with settings kept
+        if: matrix.scenario == 'january'
+        env:
+          IWRT_JANUARY_ONLY: '1'
+        run: python3 -u tests/x86_uefi_upgrade.py
+      - name: Upload per-scenario test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86-${{ matrix.scenario }}-acceptance-evidence
+          path: report/
+          if-no-files-found: warn
+          retention-days: 14
