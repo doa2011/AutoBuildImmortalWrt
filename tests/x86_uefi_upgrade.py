@@ -333,7 +333,33 @@ def extra_state(g, *, include_vpn):
     return pairs
 
 
-def assert_native_backup(g, *, include_vpn):
+def firewall_probe(g, source):
+    """Inspect only the isolated test guest's hash and exact named WAN zone."""
+    stem = "/tmp/ci-fwcheck"
+    g.command(f"umask 077; mkdir -p {stem}")
+    if source == "archive":
+        g.command(r"tar -tzf /tmp/ci-config-backup.tar.gz | grep -E '^(\./)?etc/config/firewall$' > /tmp/ci-fw-member")
+        g.command(f'read entry < /tmp/ci-fw-member; tar -xOzf /tmp/ci-config-backup.tar.gz "$entry" >{stem}/firewall')
+    else:
+        g.command(f"cp /etc/config/firewall {stem}/firewall")
+    try:
+        sha = re.search(r"^([a-f0-9]{64})[ \t]", g.command(f"sha256sum {stem}/firewall"), re.M)
+        opts = f"uci -q -c {stem} -P {stem}"
+        g.command(f"{opts} show firewall > {stem}/fields")
+        output = g.command(rf'''sed -n "s/^\(firewall\..*\)\.name='wan'$/\1/p" {stem}/fields''')
+        zones = re.findall(r"^(firewall\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", output, re.M)
+        if sha is None or len(zones) != 1:
+            raise RuntimeError("Cannot identify a single committed WAN zone/hash in " + source)
+        committed = g.command(f"{opts} get {shlex.quote(zones[0] + '.input')}")
+        value = re.search(r"^(ACCEPT|REJECT|DROP)$", committed, re.M)
+        if value is None:
+            raise RuntimeError("Unrecognized committed WAN input policy in " + source)
+        return {"sha256": sha[1], "section": zones[0], "input": value[1]}
+    finally:
+        g.command(f"rm -f {stem}/firewall {stem}/fields /tmp/ci-fw-member; rmdir {stem}")
+
+
+def assert_native_backup(g, *, include_vpn, evidence):
     # No custom sysupgrade keep file or manual copy is added by the harness.
     # This independently verifies the exact January image's native backup chooses them.
     members = (
@@ -347,6 +373,9 @@ def assert_native_backup(g, *, include_vpn):
         g.command(r"tar -tzf /tmp/ci-config-backup.tar.gz | sed -e 's#^\./##' -e 's#^/##' > /tmp/ci-archive-members", timeout=85)
         for member in members:
             g.command("grep -Fxq -- " + shlex.quote(member) + " /tmp/ci-archive-members")
+        evidence["native_backup"] = firewall_probe(g, "archive")
+        out = g.command(r"grep -E '^etc/(init[.]d/advancedplus|rc[.]local|uci-defaults/)' /tmp/ci-archive-members || true")
+        evidence["native_startup_members"] = re.findall(r"^etc/[A-Za-z0-9_./-]+$", out, re.M)
     finally:
         g.command("rm -f /tmp/ci-config-backup.tar.gz /tmp/ci-archive-members")
     return list(members)
@@ -450,7 +479,9 @@ def main(result):
         result["preservation_exclusions"] = CONFIG_EXCLUSIONS.copy()
         if result["extra_configuration_before"] != expected_extra:
             raise RuntimeError("Synthetic DHCP, startup or SoftEther settings did not take effect on January firmware")
-        result["native_backup_members_verified"] = assert_native_backup(g, include_vpn=vpn_seeded)
+        fw_evidence = result.setdefault("firewall_probes", {})
+        fw_evidence["old_committed_before_backup"] = firewall_probe(g, "live")
+        result["native_backup_members_verified"] = assert_native_backup(g, include_vpn=vpn_seeded, evidence=fw_evidence)
         g.command(r"mkdir -p /mnt/upgrade-test && mount -t vfat -o ro /dev/vdb /mnt/upgrade-test && "
                   r"cp /mnt/upgrade-test/candidate.img.gz /tmp/candidate.img.gz && umount /mnt/upgrade-test", 90)
         g.command(f"printf '%s  %s\\n' {NEW_SHA} /tmp/candidate.img.gz | sha256sum -c -")
@@ -459,6 +490,7 @@ def main(result):
             raise RuntimeError("Image check was not clean; not flashing even the disposable disk")
         result["image_check"] = "passed without force"
         g.command(r"sysupgrade -l | grep -q 'etc/shadow' && sysupgrade -l | grep -q 'etc/config/system'")
+        fw_evidence["old_committed_before_flash"] = firewall_probe(g, "live")
         result["stage"] = "flashing disposable copy with normal keep-settings policy"
         g.upgrade()
     finally:
@@ -469,6 +501,8 @@ def main(result):
     try:
         g.boot()
         result["after"] = state(g)
+        fw_evidence["upgraded_committed_at_boot"] = firewall_probe(g, "live")
+        g.command("sha256sum /etc/init.d/advancedplus /rom/etc/init.d/advancedplus")
         if result["after"]["version"] != "25.12.2":
             raise RuntimeError("Upgrade did not boot 25.12.2")
         for pkg in PACKAGES:
@@ -478,8 +512,15 @@ def main(result):
         g.command("test -s /usr/share/luci/menu.d/luci-app-softether4-admin.json && "
                   "test -s /usr/share/luci/menu.d/luci-app-immortal-release.json")
         result["extra_configuration_after"] = extra_state(g, include_vpn=vpn_seeded)
+        fw_evidence["upgraded_committed_after_services"] = firewall_probe(g, "live")
         result["changed"] = {k: [PRE[k], result["after"][k]] for k in PRE
-                             if k != "version" and PRE[k] != result["after"][k]}
+                             if k not in ("version", "wan_input") and PRE[k] != result["after"][k]}
+        # Compare the named WAN zone, not the transient @zone[1] ordering.
+        if any(fw_evidence[key]["input"] != PRE["wan_input"] for key in
+               ("old_committed_before_backup", "native_backup", "old_committed_before_flash",
+                "upgraded_committed_at_boot", "upgraded_committed_after_services")):
+            result["changed"]["wan_input_trace"] = {key: value["input"] for key, value in fw_evidence.items()
+                                                    if isinstance(value, dict)}
         result["changed"].update({k: [v, result["extra_configuration_after"][k]]
                                   for k, v in expected_extra.items()
                                   if v != result["extra_configuration_after"][k]})
