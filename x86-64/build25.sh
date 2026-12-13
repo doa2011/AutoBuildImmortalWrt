@@ -63,6 +63,9 @@ if [ -n "${EXTRA_APK_DIR:-}" ]; then
         cp -f -- "$addon" "$IB_ROOT/packages/" || exit 1
     done
     CUSTOM_PACKAGES="$CUSTOM_PACKAGES $extra_names"
+    if [ "${INCLUDE_RELEASE_ADDONS:-no}" = yes ]; then
+        CUSTOM_PACKAGES="$CUSTOM_PACKAGES softethervpn-server softethervpn-base luci-app-softether4-admin luci-app-immortal-release"
+    fi
 fi
 
 # 输出调试信息

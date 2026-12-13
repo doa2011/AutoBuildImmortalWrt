@@ -1,0 +1,15 @@
+{
+  "luci-app-immortal-release": {
+    "description": "Access verified upgrades from the project’s release repository",
+    "read": {
+      "ubus": {
+        "immortal_release": ["status"]
+      }
+    },
+    "write": {
+      "ubus": {
+        "immortal_release": ["check", "download", "flash", "clear"]
+      }
+    }
+  }
+}

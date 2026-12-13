@@ -62,6 +62,10 @@ mkdir -p "$addon/geco" dl
 cp -a "$work/geco/gecoosac" "$work/geco/luci-app-gecoosac" "$work/geco/LICENSE" "$addon/geco/"
 cp -a "$work/turbo/luci-app-turboacc" "$addon/"
 python3 "$project/shell/port-turboacc-25.12.2.py" "$addon/luci-app-turboacc"
+for name in luci-app-softether4-admin luci-app-immortal-release; do
+    test -f "$project/package/addons/$name/Makefile"
+    cp -a "$project/package/addons/$name" "$addon/"
+done
 
 # Only the packaging and LuCI sources are open upstream. Pin and verify the
 # publisher-provided x86_64 daemon, then let the SDK build its APK and LuCI APK.
@@ -70,10 +74,12 @@ fetch https://github.com/laipeng668/luci-app-gecoosac/releases/download/V2.2.202
 check_sha 2fa24bce8cf2cb6923f8f01197eb68ca07507d61f1ecaefd0d1e82c7fde16086 "dl/$daemon"
 readelf -h "dl/$daemon" | grep -qE 'Machine:.*(X86-64|x86-64)'
 
-requested=(gecoosac luci-app-gecoosac luci-app-turboacc)
+requested=(gecoosac luci-app-gecoosac luci-app-turboacc luci-app-softether4-admin luci-app-immortal-release)
 targets=(package/extra-luci/geco/gecoosac/compile
          package/extra-luci/geco/luci-app-gecoosac/compile
-         package/extra-luci/luci-app-turboacc/compile)
+         package/extra-luci/luci-app-turboacc/compile
+         package/extra-luci/luci-app-softether4-admin/compile
+         package/extra-luci/luci-app-immortal-release/compile)
 if (( build_advanced )); then
     checkout_exact sirpdboy/luci-app-advancedplus aba81aa40e0f9aa1f1c5a69ee66a7a943a5f6384 "$work/advanced"
     mkdir "$addon/luci-app-advancedplus"
@@ -85,7 +91,8 @@ fi
 # SDK feeds.conf.default belongs to this release and pins the package sources.
 # base supplies target libcap and lua/host, which are not in packages/luci.
 ./scripts/feeds update base luci packages
-./scripts/feeds install libcap lua openssl-util coreutils luci-base luci-compat firewall4 kmod-nft-fullcone
+./scripts/feeds install libcap lua openssl-util coreutils luci-base luci-compat firewall4 kmod-nft-fullcone \
+    softethervpn-server rpcd libubox luci-mod-system jq curl ca-bundle coreutils-timeout
 test -f package/feeds/base/libcap/Makefile || {
     echo "SDK base feed did not install target libcap" >&2
     exit 1

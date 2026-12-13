@@ -1,0 +1,7 @@
+# Mark a sysupgrade archive before 80_mount_root extracts it. /tmp is volatile.
+iwrt_mark_config_restore() {
+    if [ -f /sysupgrade.tgz ] || [ -f /tmp/sysupgrade.tar ]; then
+        (umask 077; : > /tmp/.iwrt-restoring-config)
+    fi
+}
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_mount_root iwrt_mark_config_restore

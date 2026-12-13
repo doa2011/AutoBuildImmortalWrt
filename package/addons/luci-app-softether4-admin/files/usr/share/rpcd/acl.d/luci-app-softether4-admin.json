@@ -1,0 +1,7 @@
+{
+  "luci-app-softether4-admin": {
+    "description": "Manage the local SoftEther VPN 4 service",
+    "read": { "ubus": { "softether4-admin": [ "status" ] } },
+    "write": { "ubus": { "softether4-admin": [ "service", "manage" ] } }
+  }
+}

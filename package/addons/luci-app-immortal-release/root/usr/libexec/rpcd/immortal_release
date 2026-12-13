@@ -1,0 +1,267 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# All writes are to a root-owned, mode 0700 directory under tmpfs.
+# The RPC cannot select arbitrary URLs, paths, commands or upgrade flags.
+umask 077
+export LC_ALL=C
+
+ROOT=/tmp/immortal-release
+LOCK="$ROOT/lock"
+STATE="$ROOT/status.json"
+CANDIDATE="$ROOT/candidate.json"
+IMG="$ROOT/firmware.img.gz"
+LIB=/usr/share/immortal-release
+API=https://api.github.com/repos/doa2011/AutoBuildImmortalWrt/releases
+IDFILE=/rom/etc/immortal-release/build-id
+RELEASE=/rom/etc/openwrt_release
+MOUNTINFO=/proc/self/mountinfo
+
+id_ok() {
+	printf '%s\n' "$1" | grep -Eq '^x86-64-v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})-r[1-9][0-9]{0,5}$'
+}
+installed_id() { IFS= read -r c 2>/dev/null < "$IDFILE" && printf '%s' "$c"; }
+get_candidate() { jq -er "$1" "$CANDIDATE" 2>/dev/null; }
+reply() {
+	jq -cn --argjson ok "$1" --arg code "$2" '{ok:$ok,code:$code}'
+}
+ensure_dir() {
+	[ -d "$ROOT" ] || mkdir -m 700 "$ROOT" || return 1
+	[ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = '0:700' ]
+}
+write_state() {
+	local phase="$1" code="$2" now v tag size hash
+	now="$(date +%s)"
+	v="$(installed_id)"
+	tag="$(get_candidate .tag)"
+	size="$(get_candidate .image.size)"
+	hash="$(get_candidate .image.sha256)"
+	jq -cn --arg phase "$phase" --arg code "$code" --arg current "$v" --arg tag "$tag" \
+		--arg size "$size" --arg sha256 "$hash" --argjson timestamp "$now" \
+		'{phase:$phase,code:$code,current:$current,tag:$tag,size:$size,sha256:$sha256,timestamp:$timestamp}' \
+		> "$STATE.new" && mv -f "$STATE.new" "$STATE"
+}
+mark_error() { write_state failed "$1"; }
+local_platform_ok() {
+	local installed version
+	installed="$(installed_id)"
+	id_ok "$installed" || return 1
+	version="${installed#x86-64-v}"; version="${version%-r*}"
+	grep -Fxq "DISTRIB_RELEASE='$version'" "$RELEASE" &&
+		grep -Fxq "DISTRIB_TARGET='x86/64'" "$RELEASE" &&
+		[ -d /sys/firmware/efi ] &&
+		awk '$5=="/rom" && index($0," - squashfs ") { found=1 } END { exit !found }' "$MOUNTINFO" &&
+		[ -x /sbin/sysupgrade ] && [ -x /usr/libexec/validate_firmware_image ]
+}
+fetch() {
+	local url="$1" max="$2" seconds="$3" dest="$4"
+	curl -q --fail --silent --show-error --location --max-redirs 4 \
+		--proto '=https' --proto-redir '=https' --tlsv1.2 \
+		--connect-timeout 12 --max-time "$seconds" --max-filesize "$max" \
+		--output "$dest" -- "$url"
+}
+verify_blob() {
+	local path="$1" size="$2" hash="$3" actual
+	test -f "$path" && test ! -L "$path" || return 1
+	[ "$(wc -c < "$path" | tr -d '[:space:]')" = "$size" ] || return 1
+	actual="$(sha256sum "$path")" || return 1
+	[ "${actual%% *}" = "$hash" ]
+}
+verify_marker() {
+	local tag url size hash image_sha
+	tag="$(get_candidate .tag)" && url="$(get_candidate .marker.url)" &&
+		size="$(get_candidate .marker.size)" && hash="$(get_candidate .marker.sha256)" &&
+		image_sha="$(get_candidate .image.sha256)" || return 1
+	[ "$url" = "https://github.com/doa2011/AutoBuildImmortalWrt/releases/download/$tag/upgrade-safe-x86-64.json" ] ||
+		return 1
+	rm -f "$ROOT/marker"
+	fetch "$url" "$size" 40 "$ROOT/marker" &&
+		verify_blob "$ROOT/marker" "$size" "$hash" &&
+		jq -e --arg tag "$tag" --arg sha "$image_sha" -f "$LIB/verify-marker.jq" "$ROOT/marker" >/dev/null
+}
+check_current_release_metadata() {
+	local tag current after
+	tag="$(get_candidate .tag)" && id_ok "$tag" || return 1
+	current="$(installed_id)" && id_ok "$current" || return 1
+	fetch "$API/tags/$tag" 2097152 40 "$ROOT/recheck.json" || return 1
+	after="$(jq -c '[.]' "$ROOT/recheck.json" | jq -c --arg current "$current" -f "$LIB/select.jq")" ||
+		return 1
+	[ "$after" != null ] && [ "$after" = "$(cat "$CANDIDATE")" ]
+}
+work_check() {
+	local current page count allfiles
+	rm -f "$CANDIDATE" "$IMG" "$IMG.partial"
+	write_state checking checking
+	local_platform_ok || { mark_error unsupported_platform; return; }
+	current="$(installed_id)"
+	page=1
+	allfiles=
+	while [ "$page" -le 4 ]; do
+		local file="$ROOT/releases-$page.json"
+		fetch "$API?per_page=100&page=$page" 4194304 45 "$file" ||
+			{ mark_error release_api_failed; return; }
+		count="$(jq -er 'if type=="array" then length else error("type") end' "$file")" ||
+			{ mark_error release_api_failed; return; }
+		allfiles="$allfiles $file"
+		[ "$count" -eq 100 ] || break
+		page=$((page + 1))
+	done
+	[ "$page" -le 4 ] || { mark_error release_list_too_long; return; }
+	# Only generated absolute paths, not data from GitHub.
+	# shellcheck disable=SC2086
+	jq -cs add $allfiles | jq -c --arg current "$current" -f "$LIB/select.jq" > "$CANDIDATE.new" ||
+		{ mark_error release_api_failed; return; }
+	if [ "$(cat "$CANDIDATE.new")" = null ]; then
+		write_state current no_eligible_update
+		return
+	fi
+	mv -f "$CANDIDATE.new" "$CANDIDATE"
+	verify_marker || { mark_error release_not_verified; return; }
+	write_state candidate candidate
+}
+space_ok() {
+	local required free avail
+	required=$((($1 + 1023) / 1024 + 65536))
+	free="$(df -Pk "$ROOT" | awk 'END {print $4}')"
+	avail="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo)"
+	# Both RAM and the tmpfs filesystem must hold the compressed image plus 64 MiB.
+	[ -n "$free" ] && [ -n "$avail" ] && [ "$free" -ge "$required" ] && [ "$avail" -ge "$required" ]
+}
+validate_image() {
+	local diagnostics="$ROOT/validation.log"
+	/usr/bin/timeout 100 /usr/libexec/validate_firmware_image "$IMG" \
+		> "$ROOT/validate.json" 2>"$diagnostics" || return 1
+	jq -e '.valid == true and .allow_backup == true' "$ROOT/validate.json" >/dev/null || return 1
+	/usr/bin/timeout 100 /sbin/sysupgrade --test "$IMG" >> "$diagnostics" 2>&1 || return 1
+	# The x86 validator can return success and nevertheless request whole-disk
+	# replacement; on the online path that is strictly forbidden.
+	! grep -Eiq 'partition layout has changed|full image will be written|unable to determine upgrade device|image check failed|invalid image type' "$diagnostics" ||
+		return 1
+	grep -Fq 'Reading partition table from bootdisk' "$diagnostics" &&
+		grep -Fq 'Reading partition table from image' "$diagnostics"
+}
+backup_possible() {
+	local list="$ROOT/backup-list"
+	/usr/bin/timeout 45 /sbin/sysupgrade -l > "$list" 2>/dev/null || return 1
+	grep -qxE '/?etc/config/network' "$list" &&
+		grep -qxE '/?etc/config/firewall' "$list" &&
+		grep -qxE '/?etc/shadow' "$list"
+}
+work_download() {
+	local size hash url tag name
+	write_state downloading downloading
+	local_platform_ok || { mark_error unsupported_platform; return; }
+	check_current_release_metadata && verify_marker || { mark_error release_not_verified; return; }
+	tag="$(get_candidate .tag)" && name="$(get_candidate .artifact)" &&
+		size="$(get_candidate .image.size)" && hash="$(get_candidate .image.sha256)" &&
+		url="$(get_candidate .image.url)" || { mark_error release_not_verified; return; }
+	[ "$url" = "https://github.com/doa2011/AutoBuildImmortalWrt/releases/download/$tag/$name" ] ||
+		{ mark_error release_not_verified; return; }
+	rm -f "$IMG.partial" "$IMG"
+	space_ok "$size" || { mark_error insufficient_ram; return; }
+	if ! fetch "$url" "$size" 900 "$IMG.partial"; then
+		rm -f "$IMG.partial"; mark_error download_failed; return
+	fi
+	if ! verify_blob "$IMG.partial" "$size" "$hash"; then
+		rm -f "$IMG.partial"; mark_error image_digest_mismatch; return
+	fi
+	if ! mv -f "$IMG.partial" "$IMG"; then
+		rm -f "$IMG.partial"; mark_error download_failed; return
+	fi
+	write_state validating validating
+	if ! validate_image || ! backup_possible; then
+		rm -f "$IMG"; mark_error unsafe_upgrade; return
+	fi
+	write_state ready ready
+}
+fresh_stage() {
+	local age ts now
+	ts="$(jq -er .timestamp "$STATE" 2>/dev/null)" || return 1
+	now="$(date +%s)"
+	age=$((now - ts))
+	[ "$age" -ge 0 ] && [ "$age" -le 1800 ]
+}
+work_flash() {
+	local size hash
+	write_state validating validating
+	local_platform_ok && check_current_release_metadata && verify_marker ||
+		{ mark_error release_not_verified; return; }
+	size="$(get_candidate .image.size)" && hash="$(get_candidate .image.sha256)" ||
+		{ mark_error release_not_verified; return; }
+	verify_blob "$IMG" "$size" "$hash" || { mark_error image_digest_mismatch; return; }
+	validate_image && backup_possible || { mark_error unsafe_upgrade; return; }
+	write_state flashing flashing
+	# Default OpenWrt policy keeps settings and partitions; never use -F, -n, or -p.
+	# sysupgrade may disconnect/reboot before returning.
+	if /sbin/sysupgrade "$IMG"; then
+		write_state rebooting rebooting
+	else
+		mark_error flash_failed
+	fi
+}
+worker() {
+	trap 'rmdir "$LOCK"' EXIT
+	trap 'mark_error job_interrupted; exit 1' INT TERM
+	case "$1" in
+		check) work_check ;;
+		download) work_download ;;
+		flash) work_flash ;;
+		*) mark_error invalid_request ;;
+	esac
+}
+queue() {
+	local job="$1" expected="$2" requested="$3" phase
+	mkdir "$LOCK" 2>/dev/null || { reply false busy; return; }
+	if [ -n "$expected" ]; then
+		phase="$(jq -er .phase "$STATE" 2>/dev/null)"
+		if [ "$phase" != "$expected" ] || ! fresh_stage ||
+			! id_ok "$requested" || [ "$requested" != "$(get_candidate .tag)" ]; then
+			rmdir "$LOCK"
+			reply false not_ready
+			return
+		fi
+	fi
+	case "$job" in
+		check) write_state checking checking ;;
+		download) write_state downloading downloading ;;
+		flash) write_state validating validating ;;
+	esac
+	"$0" worker "$job" </dev/null >"$ROOT/job.log" 2>&1 &
+	reply true accepted
+}
+case "$1" in
+	list)
+		echo '{"status":{},"check":{},"download":{"tag":"String"},"flash":{"confirmation":"String","backup_ack":true},"clear":{}}'
+		;;
+	call)
+		ensure_dir || { reply false state_error; exit 0; }
+		case "$2" in
+			status)
+				[ -s "$STATE" ] || write_state idle idle
+				cat "$STATE"
+				;;
+			check) queue check '' '' ;;
+			download)
+				request="$(head -c 4096)"
+				tag="$(printf '%s' "$request" | jq -er '.tag|strings' 2>/dev/null)"
+				queue download candidate "$tag"
+				;;
+			flash)
+				request="$(head -c 4096)"
+				tag="$(printf '%s' "$request" | jq -er 'select(.backup_ack==true) | .confirmation | strings' 2>/dev/null)"
+				queue flash ready "$tag"
+				;;
+			clear)
+				mkdir "$LOCK" 2>/dev/null || { reply false busy; exit 0; }
+				rm -f "$CANDIDATE" "$IMG" "$IMG.partial"
+				write_state idle idle
+				rmdir "$LOCK"
+				reply true cleared
+				;;
+			*) reply false invalid_request ;;
+		esac
+		;;
+	worker)
+		ensure_dir && worker "$2"
+		;;
+	*) exit 1 ;;
+esac

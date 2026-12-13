@@ -1,0 +1,13 @@
+{
+  "admin/system/immortal-release": {
+    "title": "在线升级（项目 Release）",
+    "order": 85,
+    "action": {
+      "type": "view",
+      "path": "system/immortal-release"
+    },
+    "depends": {
+      "acl": ["luci-app-immortal-release"]
+    }
+  }
+}

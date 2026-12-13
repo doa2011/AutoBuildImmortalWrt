@@ -1,0 +1,8 @@
+{
+  "admin/services/softether4-admin": {
+    "title": "SoftEther VPN",
+    "order": 65,
+    "action": { "type": "view", "path": "softether4-admin" },
+    "depends": { "acl": [ "luci-app-softether4-admin" ] }
+  }
+}
