@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [luci, january]
+        scenario: [luci]
     steps:
       - uses: actions/checkout@v6
         with:

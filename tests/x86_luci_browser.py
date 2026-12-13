@@ -14,6 +14,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -48,13 +49,12 @@ CASES = {
 CASES.update({
     "luci-app-adguardhome": ("admin/services/adguardhome", "adguardhome", "config", "verbose", "flag", "commit", None, ("config", "enabled", "0")),
     "luci-app-argon-config": ("admin/system/argon-config", "argon", "@global[0]", "blur", "text", "commit", ("6", "7"), None),
-    "luci-app-arpbind": ("admin/network/arpbind", "arpbind", "@arpbind[0]", "enabled", "flag", "staged", None, None),
+    "luci-app-arpbind": ("admin/network/arpbind", "arpbind", "@arpbind[0]", "ipaddr", "text", "staged", ("192.0.2.81", "192.0.2.82"), ("@arpbind[0]", "enabled", "0")),
     "luci-app-bandix": ("admin/network/bandix/settings", "bandix", "general", "port", "text", "staged", ("8687", "8688"), None),
-    "luci-app-banip": ("admin/services/banip/overview", "banip", "global", "ban_debug", "flag", "staged", None, None),
     "luci-app-ddns": ("admin/services/ddns", "ddns", "global", "ddns_loglines", "text", "staged", ("251", "252"), None),
     "luci-app-dufs": ("admin/services/dufs", "dufs", "config", "render_index", "flag", "commit", None, ("config", "enabled", "0")),
-    "luci-app-lucky": ("admin/services/lucky/config", "lucky", "lucky", "delay", "text", "staged", ("8", "9"), ("lucky", "enabled", "0")),
-    "luci-app-mosdns": ("admin/services/mosdns/basic", "mosdns", "config", "cache_size", "text", "staged", ("4097", "4098"), ("config", "enabled", "0")),
+    "luci-app-lucky": ("admin/services/lucky/config", "lucky", "lucky", "delay", "text", "commit", ("8", "9"), ("lucky", "enabled", "0")),
+    "luci-app-mosdns": ("admin/services/mosdns/basic", "mosdns", "config", "cache_size", "text", "commit", ("4097", "4098"), ("config", "enabled", "0")),
     "luci-app-mwan3": ("admin/network/mwan3/globals", "mwan3", "globals", "logging", "flag", "staged", None, None),
     "luci-app-rtp2httpd": ("admin/services/rtp2httpd", "rtp2httpd", "@instance[0]", "maxclients", "text", "commit", ("17", "18"), ("@instance[0]", "enabled", "0")),
     "luci-app-rustdesk-server": ("admin/services/rustdesk-server", "rustdesk-server", "hbbs", "always_use_relay", "flag", "staged", None, ("hbbs", "enabled", "0")),
@@ -86,6 +86,7 @@ PRIORITY = (
     "luci-app-advancedplus", "luci-app-gecoosac", "luci-app-turboacc", "luci-app-dockerman",
 )
 NOT_TESTED = {
+    "luci-app-banip": "This app supplies only Save & Reload / Save & Restart. No safe save-only path; did not start or reload banIP.",
     "luci-app-firewall": "Firewall policy defaults deliberately not mutated, even as a staged change.",
     "luci-app-https-dns-proxy": "No render-independent setting audited; upstream resolvers and DNS redirection are off-limits to this fixture.",
     "luci-app-passwall": "Proxy profile and interception policies deliberately not changed.",
@@ -196,11 +197,25 @@ def login(page, origin, password):
 
 
 class BrowserChecks:
-    def __init__(self, context, origin, g):
+    def __init__(self, context, origin, g, session_factory=None, blocked=None):
         self.g, self.origin, self.context = g, origin, context
+        self.session_factory = session_factory
+        self.blocked = blocked if blocked is not None else set()
+
+    def quickstart_ready(self):
+        # Installed controller redirects to Status while the daemon is absent.
+        # Diagnose startup rather than counting the generic Status page or
+        # starting a service that the candidate itself did not start.
+        out = self.g.command(
+            r'i=0; while ! pgrep -x quickstart >/dev/null && [ "$i" -lt 15 ]; do i=$((i+1)); sleep 1; done; '
+            r'if pgrep -x quickstart >/dev/null; then echo __LCI_QUICKSTART__running; else echo __LCI_QUICKSTART__absent; fi',
+            timeout=25,
+        )
+        return "__LCI_QUICKSTART__running" in out.splitlines()
 
     def open(self, page, route):
         errors, broken = [], []
+        self.blocked.clear()
         def on_error(exc):
             errors.append(str(exc)[:240])
         def on_response(r):
@@ -220,7 +235,10 @@ class BrowserChecks:
             expected_path = (PREFIX + route).rstrip("/")
             actual_path = urlsplit(page.url).path.rstrip("/")
             if actual_path != expected_path and not actual_path.startswith(expected_path + "/"):
-                return {"status": "FAIL", "reason": "Redirected outside the app (" + actual_path[:180] + ")."}
+                detail = ""
+                if route == "admin/quickstart" and actual_path == PREFIX + "admin/status":
+                    detail = " This is the built-in fallback; the Quickstart view was not loaded."
+                return {"status": "FAIL", "reason": "Redirected outside the app (" + actual_path[:180] + ")." + detail}
             content = page.locator("#view, #maincontent, main, #maincontent-system").first
             content.wait_for(state="visible", timeout=11000)
             page.wait_for_function("""() => {
@@ -235,12 +253,14 @@ class BrowserChecks:
             # Catch immediate loader failures without waiting for infinitely polling pages.
             page.wait_for_timeout(225)
             if errors or broken:
-                return {"status": "FAIL", "reason": "; ".join((errors + broken)[:4])}
+                return {"status": "FAIL", "reason": "; ".join((errors + broken)[:4]),
+                        "blocked_origins": sorted(self.blocked)[:8]}
             return {"status": "PASS", "reason": "Authenticated route rendered; no observed loader errors."}
         except Exception as exc:
             return {
                 "status": "FAIL",
                 "reason": "; ".join((errors + broken)[:4]) or type(exc).__name__ + ": page did not finish rendering.",
+                "blocked_origins": sorted(self.blocked)[:8],
             }
         finally:
             page.remove_listener("pageerror", on_error)
@@ -321,14 +341,73 @@ class BrowserChecks:
                 x.set_checked(value == "1")
             else:
                 x.fill(value)
+        def validation_summary():
+            return page.evaluate("""() => Array.from(document.querySelectorAll(
+                '.cbi-input-invalid, .cbi-value-error, .cbi-section-error, .modal .alert-message.error'))
+                .filter(x => x.getClientRects().length)
+                .slice(0, 5).map(x => [x.id, x.getAttribute('data-tooltip'),
+                                     x.getAttribute('title')].filter(Boolean).join(': ').slice(0, 140))""")
+
         def save():
-            name = re.compile(r"^\s*(Save\s*(?:&|and)\s*Apply|保存并应用|保存并套用)\s*$" if mode == "commit" else r"^\s*(Save|保存|儲存)\s*$", re.I)
-            if config == "argon":
-                name = re.compile(r"^(Save current settings|保存当前设置|保存目前設定)$", re.I)
-            page.get_by_role("button", name=name).first.click(timeout=8000)
-            page.wait_for_timeout(500)
-            # New LuCI applies via confirm RPC; wait for the real write below.
+            try:
+                if mode == "commit" and config == "argon":
+                    name = re.compile(r"^(Save current settings|保存当前设置|保存目前設定)$", re.I)
+                    control = page.get_by_role("button", name=name).first
+                elif mode == "commit":
+                    # LuCI's checked primary action is a DIV UIComboButton.
+                    # Click its UL label, never the span.open / unchecked branch.
+                    combo = page.locator(".cbi-page-actions .cbi-dropdown.cbi-button-apply:not([open]):not([disabled]) > ul").first
+                    if combo.count() and combo.is_visible():
+                        control = combo
+                    else:
+                        control = page.locator(
+                            ".cbi-page-actions input.cbi-button-apply:not([disabled]), "
+                            ".cbi-page-actions button.cbi-button-apply:not([disabled])"
+                        ).first
+                else:
+                    control = page.get_by_role("button", name=re.compile(r"^\s*(Save|保存|儲存)\s*$", re.I)).first
+                control.click(timeout=8000)
+                # If the modern Save handler is still working, do not
+                # interrupt its RPCs by loading a new tab/document yet.
+                if mode == "staged":
+                    page.wait_for_function("""() => !document.querySelector(
+                        '.cbi-page-actions .cbi-button-save.spinning')""", timeout=12000)
+                page.wait_for_timeout(450)
+            except Exception as exc:
+                detail = " ".join(validation_summary()) or type(exc).__name__
+                raise RuntimeError("Save control or completion failed: " + detail) from exc
+
+        def committed(value, what):
+            for _ in range(26):
+                if self.fixture_value(config, section, option) == value:
+                    return
+                time.sleep(1)
+            raise RuntimeError(what + ": no durable value after apply; validation=" + str(validation_summary()))
+
+        def reopen(value, what):
+            opened = self.open(page, route)
+            if opened["status"] != "PASS":
+                raise RuntimeError(what + ": reopen failed: " + opened["reason"])
+            found = inspect()
+            if found != value:
+                message = what + ": value did not survive reopening"
+                errs = validation_summary()
+                if errs:
+                    message += "; validation=" + str(errs)
+                raise RuntimeError(message)
+
         try:
+            if config == "arpbind":
+                # The factory row lacks required IP, MAC and interface. Seed a
+                # disabled inert template on the disposable guest only. This
+                # feeds the form, not the pass criterion; test changes IP in UI.
+                self.g.command(
+                    r"uci -q set 'arpbind.@arpbind[0].enabled=0' && uci -q set 'arpbind.@arpbind[0].ipaddr=192.0.2.80' "
+                    r"&& uci -q set 'arpbind.@arpbind[0].macaddr=02:00:00:52:99:80' "
+                    r"&& uci -q set 'arpbind.@arpbind[0].ifname=br-lan' && uci -q commit arpbind"
+                )
+                if self.open(page, route)["status"] != "PASS":
+                    raise RuntimeError("Could not open ARP form after seeding disabled test rule.")
             original = inspect()
             if config == "turboacc" and original != "0":
                 return {"status": "NOT TESTED", "reason": "TurboACC is not disabled in this fixture."}
@@ -339,24 +418,20 @@ class BrowserChecks:
             set_field(value)
             save()
             if mode == "commit":
-                for _ in range(14):
-                    if self.fixture_value(config, section, option) == value:
-                        break
-                    time.sleep(1)
-                else:
-                    raise RuntimeError("No committed value observed after applying the form.")
-            if self.open(page, route)["status"] != "PASS" or inspect() != value:
-                raise RuntimeError("Changed value did not survive reopening the LuCI page.")
+                committed(value, "Changed value")
+            reopen(value, "Changed value")
             set_field(original)
             save()
-            if self.open(page, route)["status"] != "PASS" or inspect() != original:
-                raise RuntimeError("Original value did not survive fixture restoration.")
+            if mode == "commit":
+                # Argon was reopened immediately while apply was asynchronous.
+                # Wait for the actual restored on-disk setting this time.
+                committed(original, "Restoration")
+            reopen(original, "Restoration")
             return {"status": "PASS", "mode": mode, "field": f"{config}.{option}",
                     "reason": "GUI Save & Apply, independent UCI readback, reopened and restored sample field." if mode == "commit" else
                     "GUI Save, reopened staged value and restored; not Apply or persistent reboot."}
         finally:
-            self.g.command(f"uci -q revert {config} || true; cp -p {oldfile} {path}; rm -f {oldfile}", timeout=10)
-            # Neither the appliance nor its config is kept after this virtual fixture.
+            self.g.command(f"uci -q revert {config} || true; cp -p {oldfile} {path} && cmp -s {oldfile} {path} && rm -f {oldfile}", timeout=10)
 
     def run(self, expected, actual, files, result):
         ordered = sorted(expected | actual, key=lambda p: (PRIORITY.index(p) if p in PRIORITY else 100, p))
@@ -377,7 +452,8 @@ class BrowserChecks:
                     for route in routes:
                         p = self.context.new_page()
                         try:
-                            out["pages"].append({"route": route, **self.open(p, route)})
+                            readiness = {"quickstart_running": self.quickstart_ready()} if route == "admin/quickstart" else {}
+                            out["pages"].append({"route": route, **self.open(p, route), **readiness})
                         finally:
                             p.close()
                     failed = [p for p in out["pages"] if p["status"] != "PASS"]
@@ -395,7 +471,8 @@ class BrowserChecks:
             if pkg not in CASES and pkg != "luci-app-softether4-admin":
                 continue
             route = CASES[pkg][0] if pkg in CASES else "admin/services/softether4-admin"
-            p = self.context.new_page()
+            app_context = self.session_factory() if self.session_factory else self.context
+            p = app_context.new_page()
             try:
                 opened = self.open(p, route)
                 if opened["status"] != "PASS":
@@ -409,6 +486,8 @@ class BrowserChecks:
                 }
             finally:
                 p.close()
+                if app_context is not self.context:
+                    app_context.close()
             print(f"{pkg}: save={out['save']['status']}", flush=True)
 
 
@@ -430,20 +509,39 @@ def main(args, result):
         result["installed_luci_app_count"] = len(actual)
         password = seed_login(g)
         origin = f"http://127.0.0.1:{args.port}"
-        with sync_playwright() as p:
-            options = {"headless": True, "args": ["--disable-background-networking"]}
+        with sync_playwright() as p, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reject_proxy:
+            reject_proxy.bind(("127.0.0.1", 0))
+            proxy_port = reject_proxy.getsockname()[1]
+            options = {"headless": True, "args": [
+                "--disable-background-networking", "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                f"--proxy-server=http://127.0.0.1:{proxy_port}",
+                f"--proxy-bypass-list=<-loopback>;127.0.0.1:{args.port}",
+            ]}
             if args.chromium_path:
                 options["executable_path"] = args.chromium_path
             browser = p.chromium.launch(**options)
-            context = browser.new_context(service_workers="block", viewport={"width": 1366, "height": 960})
-            context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+            blocked = set()
+            def http_filter(r):
+                if r.request.url.startswith(origin + "/"):
+                    return r.continue_()
+                u = urlsplit(r.request.url)
+                # Never record query strings, tokens, or partner paths.
+                if u.hostname:
+                    blocked.add(u.scheme + "://" + u.hostname)
+                return r.abort()
             local_ws = f"ws://127.0.0.1:{args.port}/"
-            context.route_web_socket("**/*", lambda ws: ws.connect_to_server() if ws.url.startswith(local_ws) else ws.close())
-            page = context.new_page()
-            login(page, origin, password)
-            page.close()
+            def create_session():
+                c = browser.new_context(service_workers="block", viewport={"width": 1366, "height": 960})
+                c.route("**/*", http_filter)
+                c.route_web_socket("**/*", lambda ws: ws.connect_to_server() if ws.url.startswith(local_ws) else ws.close())
+                p0 = c.new_page()
+                login(p0, origin, password)
+                p0.close()
+                return c
+            context = create_session()
             result["authenticated_desktop_browser"] = "Chromium 1366x960"
-            BrowserChecks(context, origin, g).run(expected, actual, files, result)
+            BrowserChecks(context, origin, g, create_session, blocked).run(expected, actual, files, result)
             browser.close()
     finally:
         g.close()
