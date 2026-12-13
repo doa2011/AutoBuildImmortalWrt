@@ -9,6 +9,8 @@ export PATH
 service_init=/etc/init.d/softethervpnserver
 vpncmd=/usr/bin/vpncmd
 run_timeout=/usr/bin/timeout
+service_lock=/var/run/softether4-admin.service.lock
+service_result=/var/run/softether4-admin.service.result
 
 reply() {
 	json_init
@@ -26,7 +28,7 @@ read_input() {
 }
 
 status() {
-	local installed=0 running=0 enabled=0
+	local installed=0 running=0 enabled=0 busy=0 last=""
 	[ -x "$service_init" ] && [ -x "$vpncmd" ] && installed=1
 	pidof vpnserver >/dev/null 2>&1 && running=1
 	[ "$installed" = 1 ] && "$service_init" enabled >/dev/null 2>&1 && enabled=1
@@ -34,6 +36,11 @@ status() {
 	json_add_boolean installed "$installed"
 	json_add_boolean running "$running"
 	json_add_boolean enabled "$enabled"
+	[ -d "$service_lock" ] && busy=1
+	json_add_boolean busy "$busy"
+	if IFS= read -r last 2>/dev/null <"$service_result"; then
+		case "$last" in applied|failed) json_add_string last_service_result "$last";; esac
+	fi
 	json_dump
 }
 
@@ -45,11 +52,36 @@ service_action() {
 		start|stop|restart|enable|disable) ;;
 		*) reply 0 invalid_action; return ;;
 	esac
-	if "$run_timeout" -k 1 7 "$service_init" "$action" </dev/null >/dev/null 2>&1; then
-		reply 1 service_applied
-	else
-		reply 0 service_failed
-	fi
+	if [ ! -x "$service_init" ]; then reply 0 service_failed; return; fi
+	case "$action" in
+		enable|disable)
+			# Only changes boot symlinks; do not wait behind vpnserver startup.
+			if "$run_timeout" -k 1 4 "$service_init" "$action" </dev/null >/dev/null 2>&1; then
+				reply 1 service_applied
+			else
+				reply 0 service_failed
+			fi
+			return
+			;;
+	esac
+	# A cold v4 server start can take longer than the RPC deadline.
+	# Keep exactly the same fixed helper and ACL; decouple only the long
+	# lifecycle operations, and do not claim that a queued action succeeded.
+	umask 077
+	mkdir "$service_lock" || { reply 0 service_busy; return; }
+	rm -f "$service_result"
+	(
+		trap 'rm -f "$service_lock/result"; rmdir "$service_lock"' EXIT
+		trap 'exit 1' HUP INT TERM
+		if "$run_timeout" -k 2 45 "$service_init" "$action"; then
+			printf '%s\n' applied >"$service_lock/result"
+		else
+			printf '%s\n' failed >"$service_lock/result"
+		fi
+		mv -f "$service_lock/result" "$service_result"
+	# Never allow a daemon descendant to retain RPC's stdin/stdout/stderr.
+	) </dev/null >/dev/null 2>&1 &
+	reply 1 service_queued
 }
 
 valid_id() {

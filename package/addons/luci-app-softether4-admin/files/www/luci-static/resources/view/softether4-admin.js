@@ -28,6 +28,9 @@ const manage = rpc.declare({
 
 const labels = {
 	service_applied: '已更新服务状态。',
+	service_queued: '服务命令已提交，正在等待结果…',
+	service_busy: '已有服务命令正在执行。',
+	service_incomplete: '暂未确认命令完成，请刷新后核对服务状态。',
 	management_applied: '配置已提交到本机 SoftEther。新建用户还需单独设置用户密码。',
 	management_read: '已读取。',
 	invalid_request: '请求格式无效。',
@@ -59,7 +62,7 @@ return view.extend({
 		let busy = false;
 
 		function showStatus(result) {
-			detail.textContent = result.installed === true
+			detail.textContent = result.busy === true ? _('服务命令执行中。') : result.installed === true
 				? _('运行：%s；开机启动：%s。').format(result.running ? _('是') : _('否'), result.enabled ? _('是') : _('否'))
 				: _('没有检测到 SoftEther 4 服务，或账号不具备读取权限。');
 		}
@@ -98,10 +101,28 @@ return view.extend({
 			return status().then(showStatus);
 		}
 
+		function waitService(action, attempts) {
+			return status().then(function(result) {
+				showStatus(result);
+				if (result.busy === true && attempts > 0)
+					return new Promise(function(resolve) { window.setTimeout(resolve, 1250); })
+						.then(function() { return waitService(action, attempts - 1); });
+				const expected = action !== 'stop';
+				if (result.last_service_result === 'applied' && result.running === expected)
+					showResult({ message: 'service_applied' });
+				else if (result.last_service_result === 'failed')
+					showResult({ message: 'service_failed' });
+				else
+					showResult({ message: 'service_incomplete' });
+			});
+		}
+
 		function svc(action) {
 			return function() {
 				return changeService(action).then(function(result) {
 					showResult(result);
+					if (result.ok === true && result.message === 'service_queued')
+						return waitService(action, 46);
 					return refresh();
 				});
 			};
