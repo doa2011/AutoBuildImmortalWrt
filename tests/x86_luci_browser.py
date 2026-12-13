@@ -1,0 +1,397 @@
+"""Authenticated, disconnected browser acceptance of the packages in a built image.
+
+Run after SHA-verifying the artifact and creating vm/fresh.img. Not a WAN,
+physical-hardware, upgrade, account, or service-traffic test. Statuses for page
+loads and saved settings are deliberately independent.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import time
+from urllib.parse import urlsplit
+
+PREFIX = "/cgi-bin/luci/"
+REPORT = Path("report")
+PKG = re.compile(r"luci-app-[a-zA-Z0-9.+_-]+")
+METADATA = re.compile(r"/(?:usr/share/luci/menu\.d/[a-zA-Z0-9.+_/-]+\.json|usr/lib/lua/luci/controller/[a-zA-Z0-9.+_/-]+\.lua)")
+ROUTE = re.compile(r"admin(?:/[a-zA-Z0-9_.-]+){2,}")
+SAFE_ACTIONS = {"view", "cbi", "template", "form"}
+# These are not setting forms, even though they have authenticated menus.
+NO_SETTING_FORM = {
+    "luci-app-immortal-release": "Action-only release page; no configuration form; download/flash not clicked.",
+    "luci-app-filemanager": "Filesystem action page; no app configuration form.",
+    "luci-app-package-manager": "Package action page; package installation/removal not tested.",
+    "luci-app-store": "Package action page; package installation/removal not tested.",
+}
+# Only these audited, synthetic values are mutated. A staged LuCI save is
+# distinct from Apply and independent committed-file readback.
+CASES = {
+    "luci-app-advancedplus": ("admin/system/advancedplus/advancedset", "advancedplus", "@basic[0]", "wizard", "flag", "staged"),
+    "luci-app-gecoosac": ("admin/services/gecoosac", "gecoosac", "config", "showtip", "flag", "commit"),
+    "luci-app-turboacc": ("admin/network/turboacc", "turboacc", "config", "enabled", "flag", "staged"),
+    "luci-app-dockerman": ("admin/services/dockerman/configuration", "dockerd", "globals", "ps_flags", "text", "commit"),
+}
+PRIORITY = ("luci-app-softether4-admin", "luci-app-immortal-release", *CASES)
+
+
+def manifest_packages(path):
+    names = set()
+    for line in path.read_text().splitlines():
+        name = line.partition(" - ")[0]
+        if PKG.fullmatch(name):
+            names.add(name)
+    if not names:
+        raise RuntimeError("No luci-app packages in the artifact manifest.")
+    return names
+
+
+def inventory(g):
+    """Read apk package-owned menu/controller files from the running image."""
+    cmd = r"""printf '\n__LCI_APK_BEGIN__\n'; apk info | sed -n '/^luci-app-/p'; printf '__LCI_APK_END__\n'; for pkg in $(apk info | sed -n '/^luci-app-[a-zA-Z0-9._+-]*$/p'); do apk info -L "$pkg" | while IFS= read -r name; do name="/${name#/}"; case "$name" in /usr/share/luci/menu.d/*.json|/usr/lib/lua/luci/controller/*.lua) if [ -f "$name" ]; then printf '__LCI_FILE__\t%s\t%s\t' "$pkg" "$name"; base64 "$name" | tr -d '\n'; printf '\n'; fi;; esac; done; done"""
+    output = g.command(cmd, timeout=150)
+    match = re.search(r"^__LCI_APK_BEGIN__\n(.*?)^__LCI_APK_END__$", output, re.M | re.S)
+    if not match:
+        raise RuntimeError("Cannot parse guest APK inventory.")
+    packages = set(x for x in match[1].splitlines() if PKG.fullmatch(x))
+    files = {p: [] for p in packages}
+    for line in output.splitlines():
+        if not line.startswith("__LCI_FILE__\t"):
+            continue
+        _, pkg, path, blob = line.split("\t", 3)
+        if pkg in files and METADATA.fullmatch(path):
+            files[pkg].append((path, base64.b64decode(blob, validate=True).decode("utf-8")))
+    return packages, files
+
+
+def find_routes(files):
+    """Only ordinary GET view/CBI/template/form routes, never arbitrary RPC actions."""
+    routes = set()
+    for path, data in files:
+        if path.endswith(".json"):
+            obj = json.loads(data)
+            for route, entry in obj.items():
+                if not isinstance(entry, dict):
+                    continue
+                action = entry.get("action", {})
+                if isinstance(action, dict) and action.get("type") in SAFE_ACTIONS and safe_route(route):
+                    routes.add(route)
+        else:
+            for m in re.finditer(r"""\bentry\s*\(\s*\{([^}]+)\}\s*,\s*(?:view|cbi|template|form)\s*\(""", data, re.S):
+                route = "/".join(re.findall(r"""['"]([a-zA-Z0-9_.-]+)['"]""", m[1]))
+                if safe_route(route):
+                    routes.add(route)
+    return sorted(routes, key=lambda x: (x.count("/"), x))
+
+
+def safe_route(route):
+    return ROUTE.fullmatch(route) and not re.search(
+        r"(?:^|/)(?:logout|reload|restart|disable|enable|reset|delete|apply|start|stop|"
+        r"reboot|flash|download|upload|install|remove|exec|customrun|prune|clear)(?:/|$)", route,
+        re.I,
+    )
+
+
+def seed_login(g):
+    """Synthetic root credential only on a disposable, network-restricted disk."""
+    password = secrets.token_urlsafe(24)
+    shadow_hash = subprocess.run(
+        ["openssl", "passwd", "-6", "-stdin"], input=password + "\n", text=True,
+        stdout=subprocess.PIPE, check=True,
+    ).stdout.strip()
+    if not re.fullmatch(r"\$6\$[./a-zA-Z0-9]+\$[./a-zA-Z0-9]+", shadow_hash):
+        raise RuntimeError("Could not create synthetic credential.")
+    g.command("sed -i " + shlex.quote(f"s!^root:[^:]*:!root:{shadow_hash}:!") + " /etc/shadow")
+    return password
+
+
+def login(page, origin, password):
+    for i in range(25):
+        try:
+            page.goto(origin + PREFIX, wait_until="domcontentloaded", timeout=4000)
+            page.locator('input[name="luci_username"]').first.wait_for(timeout=2500)
+            break
+        except Exception:
+            if i == 24:
+                raise RuntimeError("LuCI login page never became reachable.")
+            time.sleep(1)
+    page.locator('input[name="luci_username"]').first.fill("root")
+    passwd = page.locator('input[name="luci_password"]').first
+    passwd.fill(password)
+    passwd.press("Enter")
+    passwd.wait_for(state="detached", timeout=30000)
+    if not any(c["name"].startswith("sysauth") for c in page.context.cookies()):
+        raise RuntimeError("No LuCI session cookie after the login.")
+
+
+class BrowserChecks:
+    def __init__(self, context, origin, g):
+        self.g, self.origin, self.context = g, origin, context
+
+    def open(self, page, route):
+        errors, broken = [], []
+        def on_error(exc):
+            errors.append(str(exc)[:240])
+        def on_response(r):
+            path = urlsplit(r.url).path
+            if r.status >= 400 and (r.request.resource_type == "document" or
+                                    path.startswith("/luci-static/resources/") or
+                                    path in ("/ubus", "/cgi-bin/luci/admin/ubus")):
+                broken.append(f"{r.status} {path}"[:240])
+        page.on("pageerror", on_error)
+        page.on("response", on_response)
+        try:
+            resp = page.goto(self.origin + PREFIX + route, wait_until="domcontentloaded", timeout=19000)
+            if not resp or resp.status != 200:
+                return {"status": "FAIL", "reason": f"Page HTTP status {resp.status if resp else 'none'}"}
+            if page.locator('input[name="luci_password"]').count():
+                return {"status": "FAIL", "reason": "Returned login instead of the authenticated app."}
+            content = page.locator("#view, #maincontent, main, #maincontent-system").first
+            content.wait_for(state="visible", timeout=11000)
+            page.wait_for_function("""() => {
+                const app = document.querySelector('#view');
+                if (!app) return true;
+                const txt = (app.innerText || '').trim();
+                return txt.length > 0 &&
+                    !(txt.length < 100 && /Loading view|Please wait|正在加载|载入中/i.test(txt));
+            }""", timeout=14000)
+            if re.search(r"(?:^|\n)(?:TypeError|ReferenceError|SyntaxError|Unable to load view|Error while loading view|No page is registered)", content.inner_text(), re.I):
+                return {"status": "FAIL", "reason": "LuCI rendered an app error instead of the view."}
+            # Catch immediate loader failures without waiting for infinitely polling pages.
+            page.wait_for_timeout(225)
+            if errors or broken:
+                return {"status": "FAIL", "reason": "; ".join((errors + broken)[:4])}
+            return {"status": "PASS", "reason": "Authenticated route rendered; no observed loader errors."}
+        except Exception as exc:
+            return {
+                "status": "FAIL",
+                "reason": "; ".join((errors + broken)[:4]) or type(exc).__name__ + ": page did not finish rendering.",
+            }
+        finally:
+            page.remove_listener("pageerror", on_error)
+            page.remove_listener("response", on_response)
+
+    def fixture_value(self, config, section, option):
+        fld = shlex.quote(f"{config}.{section}.{option}")
+        # Read from /etc/config without LuCI session's savedir. The CLI's
+        # normal system-wide pending dir is empty on this disposable fixture.
+        out = self.g.command(f"printf '\\n__LCI_VALUE__%s\\n' \"$(uci -q get {fld} || true)\"")
+        m = re.search(r"^__LCI_VALUE__(.*)$", out, re.M)
+        if not m:
+            raise RuntimeError("Failed to parse committed sample setting.")
+        return m[1]
+
+    def service_enabled(self):
+        output = self.g.command(r"printf '\n'; if /etc/init.d/softethervpnserver enabled; then echo __LCI_ENABLED__yes; else echo __LCI_ENABLED__no; fi")
+        return "__LCI_ENABLED__yes" in output.splitlines()
+
+    def softether(self, page):
+        if self.service_enabled():
+            return {"status": "NOT TESTED", "reason": "Fresh SoftEther fixture was unexpectedly enabled before the test."}
+        try:
+            page.get_by_role("button", name="设为开机启动", exact=True).click(timeout=6000)
+            page.get_by_text("已更新服务状态。", exact=True).wait_for(timeout=10000)
+            if not self.service_enabled():
+                raise RuntimeError("Autostart did not persist in init state.")
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_text(re.compile(r"开机启动：是")).first.wait_for(timeout=10000)
+            page.get_by_role("button", name="取消开机启动", exact=True).click(timeout=6000)
+            page.get_by_text("已更新服务状态。", exact=True).wait_for(timeout=10000)
+            if self.service_enabled():
+                raise RuntimeError("Could not restore fixture autostart.")
+            return {"status": "PASS", "mode": "committed", "field": "autostart",
+                    "reason": "Set from actual LuCI, checked init state after reload, restored off; did not start VPN."}
+        finally:
+            self.g.command("/etc/init.d/softethervpnserver disable", timeout=10)
+
+    def form(self, page, case):
+        route, config, section, option, typ, mode = case
+        if config == "gecoosac" and self.fixture_value(config, section, "enabled") != "0":
+            return {"status": "NOT TESTED", "reason": "Gecoosac is not disabled in this fixture."}
+        before = self.fixture_value(config, section, option)
+        oldfile = f"/tmp/luci-fixture-original-{config}"
+        path = f"/etc/config/{config}"
+        self.g.command(f"cp -p {path} {oldfile}", timeout=10)
+        field_selector = f'[id^="cbid.{config}."][id$=".{option}"]'
+        tag = 'input[type="checkbox"]' if typ == 'flag' else 'input[type="text"]'
+        def field():
+            x = page.locator(f"{tag}:is({field_selector}),{field_selector} {tag}").first
+            x.wait_for(state="visible", timeout=9000)
+            return x
+        def inspect():
+            x = field()
+            return ("1" if x.is_checked() else "0") if typ == "flag" else x.input_value()
+        def set_field(value):
+            x = field()
+            if typ == "flag":
+                x.set_checked(value == "1")
+            else:
+                x.fill(value)
+        def save():
+            name = re.compile(r"^\s*(Save\s*(?:&|and)\s*Apply|保存并应用|保存并套用)\s*$" if mode == "commit" else r"^\s*(Save|保存|儲存)\s*$", re.I)
+            page.get_by_role("button", name=name).first.click(timeout=8000)
+            page.wait_for_timeout(500)
+            # New LuCI applies via confirm RPC; wait for the real write below.
+        original = inspect()
+        if config == "turboacc" and original != "0":
+            return {"status": "NOT TESTED", "reason": "TurboACC is not disabled in this fixture."}
+        value = ("0" if original == "1" else "1") if typ == "flag" else ("-w" if original == "-ww" else "-ww")
+        try:
+            set_field(value)
+            save()
+            if mode == "commit":
+                for _ in range(14):
+                    if self.fixture_value(config, section, option) == value:
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError("No committed value observed after applying the form.")
+            if self.open(page, route)["status"] != "PASS" or inspect() != value:
+                raise RuntimeError("Changed value did not survive reopening the LuCI page.")
+            set_field(original)
+            save()
+            if self.open(page, route)["status"] != "PASS" or inspect() != original:
+                raise RuntimeError("Original value did not survive fixture restoration.")
+            return [{"status": "PASS", "mode": mode, "field": f"{config}.{option}",
+                     "reason": "GUI Save & Apply, independent UCI readback, reopened and restored sample field." if mode == "commit" else
+                     "GUI Save, reopened staged value and restored; not Apply or persistent reboot."}][0]
+        finally:
+            self.g.command(f"uci -q revert {config} || true; cp -p {oldfile} {path}; rm -f {oldfile}", timeout=10)
+            # Neither the appliance nor its config is kept after this virtual fixture.
+
+    def run(self, expected, actual, files, result):
+        ordered = sorted(expected | actual, key=lambda p: (PRIORITY.index(p) if p in PRIORITY else 100, p))
+        # Open pages before any mutation. Use a new tab for each app page so
+        # a previous app's polling cannot make the next result fail.
+        for pkg in ordered:
+            out = {"package": pkg, "installed": pkg in actual, "pages": []}
+            result["apps"].append(out)
+            if pkg not in actual:
+                out["open"] = {"status": "FAIL", "reason": "Manifest package is missing from the booted guest."}
+            else:
+                routes = find_routes(files[pkg])
+                if not routes:
+                    out["open"] = {"status": "NOT TESTED", "reason": "No safe statically discoverable app route: manual check required."}
+                else:
+                    for route in routes:
+                        p = self.context.new_page()
+                        try:
+                            out["pages"].append({"route": route, **self.open(p, route)})
+                        finally:
+                            p.close()
+                    failed = [p for p in out["pages"] if p["status"] != "PASS"]
+                    out["open"] = {"status": "FAIL" if failed else "PASS",
+                                   "reason": f"{len(out['pages']) - len(failed)}/{len(out['pages'])} visible route checks passed."}
+            out["save"] = {"status": "NOT TESTED", "reason": "No audited safe per-app setting fixture for this app."}
+            print(f"{pkg}: open={out['open']['status']}", flush=True)
+
+        for out in result["apps"]:
+            pkg = out["package"]
+            if not out["installed"]:
+                continue
+            if pkg in NO_SETTING_FORM and out["open"]["status"] == "PASS":
+                out["save"] = {"status": "NOT APPLICABLE", "reason": NO_SETTING_FORM[pkg]}
+            if pkg not in CASES and pkg != "luci-app-softether4-admin":
+                continue
+            route = CASES[pkg][0] if pkg in CASES else "admin/services/softether4-admin"
+            p = self.context.new_page()
+            try:
+                opened = self.open(p, route)
+                if opened["status"] != "PASS":
+                    out["save"] = {"status": "NOT TESTED", "reason": "Settings page failed to open: " + opened["reason"]}
+                    continue
+                out["save"] = self.form(p, CASES[pkg]) if pkg in CASES else self.softether(p)
+            except Exception as exc:
+                out["save"] = {
+                    "status": "FAIL",
+                    "reason": str(exc)[:220] if isinstance(exc, RuntimeError) else type(exc).__name__ + ": GUI save fixture did not complete.",
+                }
+            finally:
+                p.close()
+            print(f"{pkg}: save={out['save']['status']}", flush=True)
+
+
+def main(args, result):
+    from playwright.sync_api import sync_playwright
+    from x86_uefi_upgrade import Guest, ovmf
+    expected = manifest_packages(args.manifest)
+    result["manifest_sha256"] = hashlib.sha256(args.manifest.read_bytes()).hexdigest()
+    result["image_sha256"] = Path("vm/candidate.sha256").read_text().strip()
+    code, vars_template = ovmf()
+    shutil.copyfile(vars_template, Path("vm/vars.fd"))
+    g = Guest("luci-browser", code, False, disk="fresh.img", luci_port=args.port)
+    try:
+        g.boot()
+        g.command(r"""test "$(uci -q get network.lan.ipaddr)" = 192.168.99.1 && test "$(uci -q get firewall.@zone[1].input)" = REJECT""")
+        actual, files = inventory(g)
+        result["manifest_only"] = sorted(expected - actual)
+        result["runtime_only"] = sorted(actual - expected)
+        result["installed_luci_app_count"] = len(actual)
+        password = seed_login(g)
+        origin = f"http://127.0.0.1:{args.port}"
+        with sync_playwright() as p:
+            options = {"headless": True, "args": ["--disable-background-networking"]}
+            if args.chromium_path:
+                options["executable_path"] = args.chromium_path
+            browser = p.chromium.launch(**options)
+            context = browser.new_context(service_workers="block", viewport={"width": 1366, "height": 960})
+            context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+            page = context.new_page()
+            login(page, origin, password)
+            page.close()
+            result["authenticated_desktop_browser"] = "Chromium 1366x960"
+            BrowserChecks(context, origin, g).run(expected, actual, files, result)
+            browser.close()
+    finally:
+        g.close()
+
+
+def write_result(result):
+    REPORT.mkdir(exist_ok=True)
+    (REPORT / "luci-browser.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    rows = [
+        "## LuCI runtime acceptance (isolated QEMU)", "",
+        "OPEN is separate from SAVE. PASS (staged) means GUI Save/reopen, not committed configuration.",
+        "PASS (committed) refers to the stated single fixture only. Unexercised operations, connectivity, and services are not certified.",
+        "", "| APK | Open | Save | Evidence |", "|---|---:|---:|---|",
+    ]
+    for item in result["apps"]:
+        a, b = item.get("open", {}), item.get("save", {})
+        reason = "; ".join((a.get("reason", ""), b.get("reason", ""))).replace("|", "/").replace("\n", " ")
+        mode = " (" + b["mode"] + ")" if "mode" in b else ""
+        rows.append(f"| `{item['package']}` | {a.get('status','NOT TESTED')} | {b.get('status','NOT TESTED')}{mode} | {reason} |")
+    if result.get("error"):
+        rows += ["", "**Harness error:** " + result["error"]]
+    markdown = "\n".join(rows) + "\n"
+    (REPORT / "luci-browser.md").write_text(markdown)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(markdown)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", type=Path, required=True)
+    ap.add_argument("--port", type=int, default=18080, choices=range(1024, 65536), metavar="1024..65535")
+    ap.add_argument("--chromium-path")
+    args = ap.parse_args()
+    REPORT.mkdir(exist_ok=True)
+    result = {"apps": []}
+    try:
+        main(args, result)
+        rc = int(bool(result["manifest_only"] or result["runtime_only"] or any(
+            a["open"]["status"] == "FAIL" or a["save"]["status"] == "FAIL" for a in result["apps"]
+        )))
+    except Exception as exc:
+        result["error"] = type(exc).__name__ + ": " + str(exc)[:320]
+        rc = 2
+    finally:
+        write_result(result)
+    raise SystemExit(rc)

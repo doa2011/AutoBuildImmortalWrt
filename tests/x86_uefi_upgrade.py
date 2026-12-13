@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import selectors
+import shlex
 import shutil
 import subprocess
 import time
@@ -42,7 +43,16 @@ def ovmf():
 
 
 class Guest:
-    def __init__(self, label, ovmf_code, include_carrier, disk="disk.img"):
+    def __init__(self, label, ovmf_code, include_carrier, disk="disk.img", luci_port=None):
+        # Upgrade tests have both NICs disconnected. Browser tests may wire only
+        # LAN to the CI host's loopback LuCI port; restrict=on blocks WAN/host access.
+        lan_netdev = "hubport,id=lan,hubid=2"
+        if luci_port is not None:
+            if not isinstance(luci_port, int) or not 1024 <= luci_port <= 65535:
+                raise ValueError("Invalid loopback LuCI test port")
+            lan_netdev = ("user,id=lan,restrict=on,ipv6=off,net=192.168.99.0/24,"
+                          "host=192.168.99.254,"
+                          f"hostfwd=tcp:127.0.0.1:{luci_port}-192.168.99.1:80")
         self.serial_file = (REPORT / (label + "-serial.log")).open("wb")
         self.qemu_file = (REPORT / (label + "-qemu.log")).open("wb")
         args = [
@@ -55,7 +65,7 @@ class Guest:
             "-device", "virtio-blk-pci,drive=system,bootindex=1",
             "-netdev", "hubport,id=wan,hubid=1",
             "-device", "e1000,netdev=wan,mac=52:54:00:00:52:10",
-            "-netdev", "hubport,id=lan,hubid=2",
+            "-netdev", lan_netdev,
             "-device", "e1000,netdev=lan,mac=52:54:00:00:52:11",
         ]
         if include_carrier:
@@ -165,8 +175,118 @@ def state(g):
     return pairs
 
 
+# Only deliberately planted test values; never dump the router's config archive.
+VPN_CONF = "/usr/libexec/softethervpn/vpn_server.config"
+VPN_INIT = "/etc/init.d/softethervpnserver"
+VPN_HUB = "CIJANUARYHUB"
+VPN_PORT = "45339"
+VPN_CMD = "/usr/libexec/softethervpn/vpncmd"
+EXTRA_UCI = {
+    "dhcp_start": ("dhcp.lan.start", "21"),
+    "dhcp_limit": ("dhcp.lan.limit", "55"),
+    "dhcp_leasetime": ("dhcp.lan.leasetime", "2h"),
+    "static_lease_section": ("dhcp.ci_january_client", "host"),
+    "static_lease_name": ("dhcp.ci_january_client.name", "ci-january-client"),
+    "static_lease_mac": ("dhcp.ci_january_client.mac", "02:00:00:00:26:01"),
+    "static_lease_ip": ("dhcp.ci_january_client.ip", "192.0.2.8"),
+    "pppoe_username": ("network.wan.username", "ci-january-pppoe"),
+}
+EXTRA_EXPECTED = {key: value for key, (_, value) in EXTRA_UCI.items()} | {
+    "cron_autostart_disabled": "yes",
+    "softether_autostart_enabled": "yes",
+    "softether_config_present": "yes",
+    "softether_hub_live": "yes",
+    "softether_listener_live": "yes",
+}
+CONFIG_EXCLUSIONS = [
+    "Manually installed packages or opkg database; APK firmware has its own packages.",
+    "Docker data, databases, arbitrary files outside backup lists, and disk expansions.",
+    "Unlisted UCI options and startup overrides; only the listed synthetic fixtures are asserted.",
+    "Real WAN PPPoE authentication, VPN clients, and network traffic; the guest is isolated.",
+]
+
+
+def vpn_ready(g, *, required):
+    out = g.command(
+        "i=0; until pidof vpnserver >/dev/null && netstat -lnt | grep -Eq ':5555[[:space:]]'; do "
+        "i=$((i+1)); if [ $i -ge 30 ]; then echo CI_VPN_NOT_READY; break; fi; "
+        "sleep 1; done; if [ $i -lt 30 ]; then echo CI_VPN_READY; fi",
+        timeout=45,
+    )
+    ready = "CI_VPN_READY" in out.splitlines()
+    if required and not ready:
+        raise RuntimeError("The January SoftEther service did not become ready on its normal management port")
+    return ready
+
+
+def seed_extra_config(g):
+    # Keep the test bounded to built-in OpenWrt service flags and known UCI fields.
+    changes = " && ".join("uci set " + shlex.quote(path + "=" + value)
+                          for path, value in EXTRA_UCI.values())
+    g.command(changes + " && uci commit dhcp && uci commit network")
+    g.command(f"test -x /etc/init.d/cron && /etc/init.d/cron disable && "
+              f"test -x {VPN_INIT} && {VPN_INIT} enable && test -x {VPN_CMD}")
+    vpn_ready(g, required=True)
+    # Ask the real January 4.x server to generate valid config, not a handwritten config stub.
+    # The hub credential below is fake, only used within the disposable offline VM.
+    payload = rf"HubCreate {VPN_HUB} /PASSWORD:ci-only-fixture-never-deployed\nListenerCreate {VPN_PORT}\n"
+    g.command(
+        "umask 077; printf " + shlex.quote(payload) + " > /tmp/ci-vpn-commands && "
+        f"{VPN_CMD} 127.0.0.1:5555 /SERVER /IN:/tmp/ci-vpn-commands </dev/null >/tmp/ci-vpn-output 2>&1; "
+        "rc=$?; rm -f /tmp/ci-vpn-commands; exit $rc",
+        timeout=40,
+    )
+    # Flush through the stock server's normal stop/start path before reading the backup inventory.
+    g.command(f"{VPN_INIT} stop && {VPN_INIT} start", timeout=55)
+    vpn_ready(g, required=True)
+
+
+def extra_state(g):
+    opts = "; ".join(rf'printf "\nCI_SETTING_{key}=%s\n" "$(uci -q get {shlex.quote(path)})"'
+                     for key, (path, _) in EXTRA_UCI.items())
+    out = g.command(opts)
+    pairs = dict(re.findall(r"^CI_SETTING_([a-z_]+)=([^\n]*)$", out, re.M))
+    if set(pairs) != set(EXTRA_UCI):
+        raise RuntimeError("Unparseable UCI fixture state")
+    # SoftEther writes runtime timestamps/auxiliary values. Compare supported behavior
+    # and known fields, not the raw bytes of a running daemon's configuration.
+    ready = vpn_ready(g, required=False)
+    probes = {
+        "cron_autostart_disabled": "test -x /etc/init.d/cron && ! /etc/init.d/cron enabled",
+        "softether_autostart_enabled": f"test -x {VPN_INIT} && {VPN_INIT} enabled",
+        "softether_config_present":
+            f"test -s {VPN_CONF} && grep -Eq '^[[:space:]]*declare[[:space:]]+{VPN_HUB}[[:space:]]*$' {VPN_CONF}",
+        "softether_hub_live":
+            f"{VPN_CMD} 127.0.0.1:5555 /SERVER /CMD HubList </dev/null "
+            f">/tmp/ci-hublist 2>&1 && grep -Eq '(^|[^A-Za-z0-9]){VPN_HUB}([^A-Za-z0-9]|$)' /tmp/ci-hublist"
+            if ready else "false",
+        "softether_listener_live": (
+            f"netstat -lnt | grep -Eq ':{VPN_PORT}[[:space:]]'" if ready else "false"),
+    }
+    for key, probe in probes.items():
+        probe_out = g.command(f"if {probe}; then echo CI_PROBE_OK; else echo CI_PROBE_FAILED; fi", timeout=40)
+        pairs[key] = "yes" if "CI_PROBE_OK" in probe_out.splitlines() else "no"
+    return pairs
+
+
+def assert_native_backup(g):
+    # No custom sysupgrade keep file or manual copy is added by the harness.
+    # This independently verifies the exact January image's native backup chooses them.
+    members = (
+        "etc/config/network", "etc/config/system", "etc/config/firewall", "etc/config/dhcp",
+        "etc/shadow", VPN_CONF.lstrip("/"), "etc/uci-defaults/10_disable_services",
+    )
+    checks = " && ".join(f"grep -Fxq -- {shlex.quote(f)} /tmp/ci-archive-members" for f in members)
+    g.command(
+        "umask 077; sysupgrade --create-backup /tmp/ci-config-backup.tar.gz && "
+        r"tar -tzf /tmp/ci-config-backup.tar.gz | sed -e 's#^\./##' -e 's#^/##' > /tmp/ci-archive-members && "
+        + checks + " && rm -f /tmp/ci-config-backup.tar.gz /tmp/ci-archive-members",
+        timeout=125,
+    )
+    return list(members)
+
+
 def rpc(g, obj, method, args):
-    import shlex
     msg = shlex.quote(json.dumps(args, separators=(",", ":")))
     out = g.command(f"ubus call {obj} {method} {msg}")
     start = out.find("\n{")
@@ -224,7 +344,10 @@ def main(result):
         g.command(r'test "$(cat /rom/etc/immortal-release/build-id)" = ' + BUILD_ID)
         g.command("test -x /etc/init.d/softethervpnserver && ! /etc/init.d/softethervpnserver enabled")
         result["fresh_vpn_autostart"] = "off"
-        fresh_ui(g, result)
+        if os.environ.get("IWRT_JANUARY_ONLY") == "1":
+            result["fresh_ui"] = "covered by separate LuCI acceptance job"
+        else:
+            fresh_ui(g, result)
     finally:
         g.close()
     shutil.copyfile(vars_template, VM / "vars.fd")
@@ -242,9 +365,15 @@ def main(result):
             r'uci set firewall.@zone[1].input=REJECT && uci set system.@system[0].hostname=upgrade-ci-old && '
             r'uci commit && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
         )
+        seed_extra_config(g)
         result["before"] = state(g)
         if result["before"] != PRE:
             raise RuntimeError("Synthetic settings not installed")
+        result["extra_configuration_before"] = extra_state(g)
+        result["preservation_exclusions"] = CONFIG_EXCLUSIONS.copy()
+        if result["extra_configuration_before"] != EXTRA_EXPECTED:
+            raise RuntimeError("Synthetic DHCP, startup or SoftEther settings did not take effect on January firmware")
+        result["native_backup_members_verified"] = assert_native_backup(g)
         g.command(r"mkdir -p /mnt/upgrade-test && mount -t vfat -o ro /dev/vdb /mnt/upgrade-test && "
                   r"cp /mnt/upgrade-test/candidate.img.gz /tmp/candidate.img.gz && umount /mnt/upgrade-test", 90)
         g.command(f"printf '%s  %s\\n' {NEW_SHA} /tmp/candidate.img.gz | sha256sum -c -")
@@ -271,9 +400,13 @@ def main(result):
         g.command("grep -Fq 'Preserved upgrade: skipped factory defaults' /etc/config/uci-defaults-log.txt")
         g.command("test -s /usr/share/luci/menu.d/luci-app-softether4-admin.json && "
                   "test -s /usr/share/luci/menu.d/luci-app-immortal-release.json")
-        result["backup_restored"] = (result["after"]["hostname"] == PRE["hostname"])
+        result["extra_configuration_after"] = extra_state(g)
         result["changed"] = {k: [PRE[k], result["after"][k]] for k in PRE
                              if k != "version" and PRE[k] != result["after"][k]}
+        result["changed"].update({k: [v, result["extra_configuration_after"][k]]
+                                  for k, v in EXTRA_EXPECTED.items()
+                                  if v != result["extra_configuration_after"][k]})
+        result["backup_restored"] = not result["changed"]
         result["stage"] = "upgraded boot and package checks complete"
         return 1 if result["changed"] else 0
     finally:
