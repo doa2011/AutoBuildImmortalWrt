@@ -657,6 +657,14 @@ def main(args, result):
         result["manifest_only"] = sorted(expected - actual)
         result["runtime_only"] = sorted(actual - expected)
         result["installed_luci_app_count"] = len(actual)
+        # Allow stock first boot to complete before the first LuCI request:
+        # the Quickstart controller registers its route based on the daemon.
+        ready = g.command(
+            r'i=0; until pgrep quickstart >/dev/null && [ -S /var/run/quickstart/local.sock ]; do '
+            r'i=$((i+1)); [ "$i" -lt 45 ] || break; sleep 1; done; '
+            r'if [ "$i" -lt 45 ]; then echo CI_QS_BEFORE_AUTH=1; else echo CI_QS_BEFORE_AUTH=0; fi',
+            timeout=55)
+        result["quickstart_ready_before_first_http"] = "CI_QS_BEFORE_AUTH=1" in ready.splitlines()
         password = seed_login(g)
         origin = f"http://127.0.0.1:{args.port}"
         with sync_playwright() as p, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reject_proxy:

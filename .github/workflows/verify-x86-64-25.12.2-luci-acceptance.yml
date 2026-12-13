@@ -13,8 +13,8 @@ concurrency:
   group: immortalwrt-x86-acceptance-${{ github.ref }}
   cancel-in-progress: true
 env:
-  SOURCE_RUN_ID: '49143270338'
-  SOURCE_HEAD_SHA: 692bb70e7e37fd04b0ae5bb19ec9a73be060e474
+  SOURCE_RUN_ID: '49148294355'
+  SOURCE_HEAD_SHA: 597e56138857603398d87b06a8bd3be18e8d7039
   SOURCE_ARTIFACT: ImmortalWrt-25.12.2-x86-64-EFI-Release-r1-test
 jobs:
   candidate:
