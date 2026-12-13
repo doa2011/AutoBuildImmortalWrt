@@ -333,6 +333,33 @@ def extra_state(g, *, include_vpn):
     return pairs
 
 
+def seed_committed_wan(g):
+    """Write a synthetic policy to the OLD disposable VM, never the target."""
+    path = "/tmp/ci-wanseed"
+    package = "ciwan_" + secrets.token_hex(4)
+    uci = f"uci -q -c {path} -P {path}"
+    g.command(f"umask 077; mkdir -p {path}; test ! -e /tmp/.uci/{package} && "
+              f"cp -p /etc/config/firewall {path}/{package}")
+    try:
+        out = g.command(
+            rf'''{uci} show {package} | sed -n "s/^\({package}\..*\)\.name='wan'$/\1/p"''')
+        zones = re.findall(rf"^({package}\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", out, re.M)
+        if len(zones) != 1:
+            raise RuntimeError("January has no unique named WAN zone to seed")
+        section = zones[0]
+        g.command(f"{uci} set {shlex.quote(section + '.input=REJECT')} && {uci} commit {package}")
+        probe = g.command(f"{uci} get {shlex.quote(section + '.input')}")
+        if "REJECT" not in probe.splitlines():
+            raise RuntimeError("The isolated January policy seed failed")
+        # This is equivalent to planting a config file on the test VM's
+        # old disk. Do not carry the test-only UCI delta into actual sysupgrade.
+        g.command("uci -q revert firewall || true")
+        g.command(f"cp -p {path}/{package} /etc/config/.ci-firewall "
+                  "&& mv -f /etc/config/.ci-firewall /etc/config/firewall")
+    finally:
+        g.command(f"rm -f {path}/{package}; rmdir {path}")
+
+
 def firewall_probe(g, source):
     """Inspect only the isolated test guest's hash and exact named WAN zone."""
     stem = "/tmp/ci-fwcheck"
@@ -483,8 +510,7 @@ def main(result):
         # Let the January boot hooks and TCP listeners settle before
         # writing our WAN policy sample. They are never disabled or modified.
         g.command("sleep 20", timeout=30)
-        g.command(r'''zone="$(uci -q show firewall | sed -n "s/^\(firewall\..*\)\.name='wan'$/\1/p")"; '''
-                  r'''test -n "$zone" && uci set "$zone.input=REJECT" && uci commit firewall''')
+        seed_committed_wan(g)
         result["before"] = state(g)
         if result["before"] != PRE:
             raise RuntimeError("Synthetic settings not installed")
