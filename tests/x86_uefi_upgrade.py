@@ -269,6 +269,12 @@ def vpn_fixture(g, args, out_file, timeout=20):
 
 
 def seed_vpn_config(g):
+    # This disposable VM reaches the serial prompt before the January netifd setup.
+    # Bring up only the guest's ephemeral loopback for the local fixture, not a UCI setting.
+    g.command("ip link set dev lo up")
+    g.command("ip -4 addr show dev lo | grep -Fq '127.0.0.1/8' || "
+              "ip addr add 127.0.0.1/8 dev lo")
+    g.command("ip -4 route get 127.0.0.1 | grep -qw lo")
     g.command(f"test -x {VPN_INIT} && {VPN_INIT} enable && test -x {VPN_CMD}")
     # rc.common enable creates startup links, not a running process.
     g.command(f"if ! pidof vpnserver >/dev/null; then ({VPN_INIT} start) </dev/null >/tmp/ci-vpn-start 2>&1 & fi")
