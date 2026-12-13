@@ -25,8 +25,8 @@ reply() {
 	jq -cn --argjson ok "$1" --arg code "$2" '{ok:$ok,code:$code}'
 }
 ensure_dir() {
-	[ -d "$ROOT" ] || mkdir -m 700 "$ROOT" || return 1
-	[ ! -L "$ROOT" ] && [ "$(stat -c '%u:%a' "$ROOT")" = '0:700' ]
+	[ -d "$ROOT" ] || mkdir -m 700 "$ROOT" 2>/dev/null || [ -d "$ROOT" ] || return 1
+	[ ! -L "$ROOT" ] && [ "$(/usr/bin/stat -c '%u:%a' "$ROOT")" = '0:700' ]
 }
 write_state() {
 	local phase="$1" code="$2" now v tag size hash

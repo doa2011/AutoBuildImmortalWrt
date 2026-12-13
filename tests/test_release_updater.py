@@ -170,6 +170,25 @@ esac
         self.assertTrue(self.rpc("download", {"tag": TARGET})["ok"])
         return self.wait()
 
+    def test_state_guard_rejects_mode_and_symlink(self):
+        self.state.mkdir()
+        self.state.chmod(0o755)
+        self.assertEqual(self.rpc('status')['code'], 'state_error')
+        self.state.rmdir()
+        self.state.symlink_to(self.d, target_is_directory=True)
+        self.assertEqual(self.rpc('status')['code'], 'state_error')
+        self.state.unlink()
+        self.assertEqual(self.rpc('status')['phase'], 'idle')
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+
+    def test_state_fails_closed_when_packaged_stat_is_missing(self):
+        source = self.exe.read_text()
+        self.assertIn('/usr/bin/stat -c', source)
+        self.exe.write_text(source.replace('/usr/bin/stat', str(self.d/'missing-stat')))
+        self.assertEqual(self.rpc('status')['code'], 'state_error')
+        self.exe.write_text(source)
+        self.assertEqual(self.rpc('status')['phase'], 'idle')
+
     def test_simulated_manual_flow_and_no_unsafe_option(self):
         self.assertEqual(self.prepare()["phase"], "ready")
         self.assertFalse((self.data/"flash-call").exists())

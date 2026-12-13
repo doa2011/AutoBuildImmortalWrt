@@ -30,7 +30,8 @@ jobs:
           python3 tests/test_release_updater.py
       - name: Install exact SDK build prerequisites
         run: |
-          sudo apt-get update -qq
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq
           sudo apt-get install -y --no-install-recommends aria2 build-essential bison clang flex gawk gettext git gcc-multilib g++-multilib libncurses-dev libssl-dev libzstd-dev python3-setuptools rsync swig unzip wget zlib1g-dev zstd
       - name: Resolve add-on packages for 25.12.2 x86-64
         id: resolve_addons
@@ -85,7 +86,7 @@ jobs:
           manifest=("$target"/*generic.manifest)
           image=("$target"/*25.12.2*generic-squashfs-combined-efi.img.gz)
           [[ ${#manifest[@]} == 1 && ${#image[@]} == 1 ]]
-          for pkg in luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac gecoosac luci-app-turboacc kmod-nft-offload kmod-nft-fullcone kmod-tcp-bbr kmod-tun softethervpn-server softethervpn-base luci-app-softether4-admin luci-app-immortal-release luci-app-dockerman; do
+          for pkg in luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac gecoosac luci-app-turboacc kmod-nft-offload kmod-nft-fullcone kmod-tcp-bbr kmod-tun softethervpn-server softethervpn-base luci-app-softether4-admin luci-app-immortal-release coreutils-stat luci-app-dockerman; do
             awk -v name="$pkg" '$1==name {print; ok=1} END{exit !ok}' "${manifest[0]}"
           done
           gzip -t "${image[0]}"
@@ -128,7 +129,8 @@ jobs:
           test "$(stat -c%s vm/disk.img)" = 1107590656
           test "$(stat -c%s vm/fresh.img)" = 1107590656
           truncate -s 384M vm/carrier.img
-          sudo apt-get update -qq
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq
           sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf mtools
           mformat -i vm/carrier.img -F ::
           mcopy -i vm/carrier.img "$new" ::/candidate.img.gz

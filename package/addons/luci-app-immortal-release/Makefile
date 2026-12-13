@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-immortal-release
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=Apache-2.0
 
 include $(INCLUDE_DIR)/package.mk
@@ -14,7 +14,7 @@ define Package/$(PKG_NAME)
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Verified project Release firmware upgrades
-  DEPENDS:=+luci-base +luci-mod-system +ca-bundle +curl +jq +coreutils-timeout
+  DEPENDS:=+luci-base +luci-mod-system +ca-bundle +curl +jq +coreutils-timeout +coreutils-stat
 endef
 
 define Package/$(PKG_NAME)/description
