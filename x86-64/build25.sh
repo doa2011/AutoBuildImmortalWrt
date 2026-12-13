@@ -1,4 +1,5 @@
 #!/bin/bash
+IB_ROOT="$(pwd -P)"
 # Log file for debugging
 # 目前支持少部分第三方软件apk 通过打开shell/apk-custom-packages.sh的注释来集成
 source shell/apk-custom-packages.sh
@@ -9,10 +10,10 @@ echo "编译固件大小为: $PROFILE MB"
 echo "Include Docker: $INCLUDE_DOCKER"
 
 echo "Create pppoe-settings"
-mkdir -p  /home/build/immortalwrt/files/etc/config
+mkdir -p  "$IB_ROOT/files/etc/config"
 
 # 创建pppoe配置文件 yml传入环境变量ENABLE_PPPOE等 写入配置文件 供99-custom.sh读取
-cat << EOF > /home/build/immortalwrt/files/etc/config/pppoe-settings
+cat << EOF > "$IB_ROOT/files/etc/config/pppoe-settings"
 enable_pppoe=${ENABLE_PPPOE}
 pppoe_account=${PPPOE_ACCOUNT}
 pppoe_password=${PPPOE_PASSWORD}
@@ -27,20 +28,42 @@ else
   # ============= 同步第三方插件库==============
   # 同步第三方软件仓库run/apk
   echo "🔄 正在同步第三方软件仓库 Cloning run file repo..."
-  git clone --depth=1 https://github.com/wukongdaily/apk.git /tmp/store-apk-repo
+  store_repo="$(mktemp -d "${TMPDIR:-/tmp}/immortalwrt-apk.XXXXXXXX")" || exit 1
+  if [ -n "${WUKONG_APK_REF:-}" ]; then
+    git init -q "$store_repo" &&
+    git -C "$store_repo" fetch -q --depth=1 https://github.com/wukongdaily/apk.git "$WUKONG_APK_REF" &&
+    git -C "$store_repo" checkout -q --detach FETCH_HEAD &&
+    test "$(git -C "$store_repo" rev-parse HEAD)" = "$WUKONG_APK_REF" || exit 1
+  else
+    git clone --depth=1 https://github.com/wukongdaily/apk.git "$store_repo" || exit 1
+  fi
 
   # 拷贝 run/x86 下所有 run 文件和apk文件 到 extra-packages 目录
-  mkdir -p /home/build/immortalwrt/extra-packages
-  cp -r /tmp/store-apk-repo/run/x86/* /home/build/immortalwrt/extra-packages/
+  mkdir -p "$IB_ROOT/extra-packages"
+  cp -r "$store_repo/run/x86/"* "$IB_ROOT/extra-packages/" || exit 1
+  rm -rf -- "$store_repo"
 
   # 说明：wukongdaily/store 是 24.10 的 IPK 源，已确认没有 25.12 可用的 APK，
   # 因此不再同步；上游适配包统一走 wukongdaily/apk。
   echo "✅ Run files copied to extra-packages:"
   # 解压并拷贝apk到packages目录
-  sh shell/apk-prepare-packages.sh
-  ls -lah /home/build/immortalwrt/packages/
+  sh shell/apk-prepare-packages.sh || exit 1
+  ls -lah "$IB_ROOT/packages/"
 fi
 
+
+# Custom SDK/APK packages are inserted after the legacy prep script (which
+# recreates packages/). They are indexed by ImageBuilder's normal signed flow.
+if [ -n "${EXTRA_APK_DIR:-}" ]; then
+    extra_names="luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac luci-app-turboacc"
+    (cd "$EXTRA_APK_DIR" && sha256sum -c SHA256SUMS) || exit 1
+    mkdir -p "$IB_ROOT/packages" || exit 1
+    for addon in "$EXTRA_APK_DIR/"*.apk; do
+        test -s "$addon" || exit 1
+        cp -f -- "$addon" "$IB_ROOT/packages/" || exit 1
+    done
+    CUSTOM_PACKAGES="$CUSTOM_PACKAGES $extra_names"
+fi
 
 # 输出调试信息
 echo "$(date '+%Y-%m-%d %H:%M:%S') - 开始构建固件..."
@@ -89,7 +112,7 @@ if echo "$PACKAGES" | grep -q "luci-app-openclash"; then
       | head -n1 \
       | cut -d '"' -f 4)
     echo "OpenClash latest apk: $URL"
-    wget "$URL" -P /home/build/immortalwrt/packages/
+    wget "$URL" -P "$IB_ROOT/packages/"
 else
     echo "⚪️ 未选择 luci-app-openclash"
 fi
@@ -112,7 +135,7 @@ fi
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Building image with the following packages:"
 echo "$PACKAGES"
 
-make image PROFILE="generic" PACKAGES="$PACKAGES" FILES="/home/build/immortalwrt/files" ROOTFS_PARTSIZE=$PROFILE
+make image PROFILE="generic" PACKAGES="$PACKAGES" FILES="$IB_ROOT/files" ROOTFS_PARTSIZE=$PROFILE
 
 if [ $? -ne 0 ]; then
     echo "$(date '+%Y-%m-%d %H:%M:%S') - Error: Build failed!"

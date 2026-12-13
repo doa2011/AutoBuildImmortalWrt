@@ -1,0 +1,73 @@
+name: Test x86-64 25.12.2 LuCI addons
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/x86-25.12-luci-addons]
+    paths:
+      - .github/workflows/test-x86-64-25.12.2-luci-addons.yml
+      - shell/**
+      - x86-64/**
+      - files/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x86-25.12-luci-addons-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install SDK host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends aria2 build-essential bison clang flex gawk gettext git gcc-multilib g++-multilib libncurses-dev libssl-dev libzstd-dev python3-setuptools rsync swig unzip wget zlib1g-dev zstd
+      - name: Resolve APKs and compile the missing packages with the exact SDK
+        run: bash shell/x86-luci-addons-25.12.2.sh "$RUNNER_TEMP/x86-extra-apks"
+      - name: Build the isolated x86-64 EFI test image
+        env:
+          IMAGEBUILDER: immortalwrt/imagebuilder@sha256:7ea93e502bfe8b09f3a0d8f8b7d3d244ecc0fbcd5207cf264abf79f5ef9b925e
+        run: |
+          mkdir -p custom bin
+          printf '%s\n' 192.168.99.1 >custom/custom_router_ip.txt
+          docker run --rm -i --user root \
+            -v "$GITHUB_WORKSPACE/bin:/home/build/immortalwrt/bin" \
+            -v "$GITHUB_WORKSPACE/files:/home/build/immortalwrt/files" \
+            -v "$GITHUB_WORKSPACE/custom:/home/build/immortalwrt/files/etc/config" \
+            -v "$GITHUB_WORKSPACE/x86-64/imm25.config:/home/build/immortalwrt/.config" \
+            -v "$GITHUB_WORKSPACE/shell:/home/build/immortalwrt/shell:ro" \
+            -v "$GITHUB_WORKSPACE/x86-64/build25.sh:/home/build/immortalwrt/build.sh:ro" \
+            -v "$RUNNER_TEMP/x86-extra-apks:/addon-apks:ro" \
+            -e PROFILE=1024 -e INCLUDE_DOCKER=yes -e ENABLE_PPPOE=no \
+            -e EXTRA_APK_DIR=/addon-apks \
+            -e WUKONG_APK_REF=e287f885d30c76dac82d18ef7565147e6140a541 \
+            "$IMAGEBUILDER" /bin/bash /home/build/immortalwrt/build.sh
+      - name: Verify all requested APKs were installed in the new image
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          target=bin/targets/x86/64
+          manifest=("$target"/*generic.manifest)
+          image=("$target"/*25.12.2*generic-squashfs-combined-efi.img.gz)
+          [[ ${#manifest[@]} == 1 && ${#image[@]} == 1 ]]
+          for pkg in luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac gecoosac luci-app-turboacc kmod-nft-offload kmod-nft-fullcone kmod-tcp-bbr; do
+            awk -v name="$pkg" '$1==name {print; ok=1} END{exit !ok}' "${manifest[0]}"
+          done
+          gzip -t "${image[0]}"
+          mkdir -p test-image
+          cp "${manifest[0]}" "${image[0]}" test-image/
+          cp "$RUNNER_TEMP/x86-extra-apks/"sources.tsv test-image/package-sources.tsv
+          cp "$RUNNER_TEMP/x86-extra-apks/"SHA256SUMS test-image/APK-SHA256SUMS
+          (cd test-image && sha256sum -- *.img.gz *.manifest > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-25.12.2-x86-64-EFI-LuCI-test
+          path: test-image/
+          if-no-files-found: error
+          retention-days: 14
