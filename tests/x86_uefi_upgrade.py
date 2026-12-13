@@ -49,8 +49,10 @@ class Guest:
             "-drive", f"if=pflash,format=raw,unit=1,file={VM / 'vars.fd'}",
             "-drive", f"if=none,id=system,format=raw,file={VM / 'disk.img'}",
             "-device", "virtio-blk-pci,drive=system,bootindex=1",
-            "-device", "e1000,mac=52:54:00:00:52:10",
-            "-device", "e1000,mac=52:54:00:00:52:11",
+            "-netdev", "hubport,id=wan,hubid=1",
+            "-device", "e1000,netdev=wan,mac=52:54:00:00:52:10",
+            "-netdev", "hubport,id=lan,hubid=2",
+            "-device", "e1000,netdev=lan,mac=52:54:00:00:52:11",
         ]
         if include_carrier:
             args += ["-drive", f"if=none,id=carrier,format=raw,file={VM / 'carrier.img'},readonly=on",
@@ -100,6 +102,13 @@ class Guest:
         origin = self.command("test -d /sys/firmware/efi && echo BOOT_MODE=efi")
         if "BOOT_MODE=efi" not in origin.splitlines():
             raise RuntimeError("Missing EFI boot evidence")
+        # The askfirst console can appear before rcS has run the UCI defaults.
+        self.command(
+            "i=0; while [ -e /etc/uci-defaults/99-custom.sh ] || "
+            "[ ! -s /etc/config/uci-defaults-log.txt ]; do "
+            "i=$((i+1)); if [ $i -ge 75 ]; then logread | tail -30; exit 1; fi; "
+            "sleep 1; done; ip link show", timeout=100,
+        )
 
     def command(self, cmd, timeout=75):
         if "\n" in cmd or "\r" in cmd:
@@ -160,6 +169,7 @@ def main(result):
         g.boot()
         result["stage"] = "January booted via UEFI"
         g.command(
+            r'if [ ! -e /sys/class/net/eth0/device ]; then modprobe e1000; sleep 2; fi; '
             r'ip link show; ls -l /sys/class/net; '
             r'test -e /sys/class/net/eth0/device && test -e /sys/class/net/eth1/device && '
             r'uci set network.lan.ipaddr=192.0.2.1 && uci set network.wan.proto=pppoe && '
