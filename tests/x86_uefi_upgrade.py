@@ -49,8 +49,8 @@ class Guest:
             "-drive", f"if=pflash,format=raw,unit=1,file={VM / 'vars.fd'}",
             "-drive", f"if=none,id=system,format=raw,file={VM / 'disk.img'}",
             "-device", "virtio-blk-pci,drive=system,bootindex=1",
-            "-device", "e1000e,mac=52:54:00:00:52:10",
-            "-device", "e1000e,mac=52:54:00:00:52:11",
+            "-device", "e1000,mac=52:54:00:00:52:10",
+            "-device", "e1000,mac=52:54:00:00:52:11",
         ]
         if include_carrier:
             args += ["-drive", f"if=none,id=carrier,format=raw,file={VM / 'carrier.img'},readonly=on",
@@ -160,7 +160,8 @@ def main(result):
         g.boot()
         result["stage"] = "January booted via UEFI"
         g.command(
-            r'test "$(find /sys/class/net/ -maxdepth 1 -name "eth*" | wc -l)" -eq 2 && '
+            r'ip link show; ls -l /sys/class/net; '
+            r'test -e /sys/class/net/eth0/device && test -e /sys/class/net/eth1/device && '
             r'uci set network.lan.ipaddr=192.0.2.1 && uci set network.wan.proto=pppoe && '
             r'uci set firewall.@zone[1].input=REJECT && uci set system.@system[0].hostname=upgrade-ci-old && '
             r'uci commit && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
