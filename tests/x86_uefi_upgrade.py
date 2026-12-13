@@ -287,8 +287,8 @@ def seed_vpn_config(g):
         vpn_fixture(g, ["/IN:/tmp/ci-vpn-commands"], "/tmp/ci-vpn-output", timeout=30)
     finally:
         g.command("rm -f /tmp/ci-vpn-commands")
-    fixture_command(g, [VPN_INIT, "stop"], "/tmp/ci-vpn-stop", 25)
-    fixture_command(g, [VPN_INIT, "start"], "/tmp/ci-vpn-start", 25)
+    fixture_command(g, [VPN_INIT, "stop"], "/tmp/ci-vpn-stop", 65)
+    fixture_command(g, [VPN_INIT, "start"], "/tmp/ci-vpn-start", 65)
     vpn_ready(g, required=True)
 
 
@@ -336,18 +336,20 @@ def extra_state(g, *, include_vpn):
 def firewall_probe(g, source):
     """Inspect only the isolated test guest's hash and exact named WAN zone."""
     stem = "/tmp/ci-fwcheck"
-    g.command(f"umask 077; mkdir -p {stem}")
+    raw = "ci_fw_" + secrets.token_hex(4)
+    # Separate the config basename so UCI cannot load /tmp/.uci/firewall.
+    g.command(f"umask 077; mkdir -p {stem}; test ! -e /tmp/.uci/{raw}")
     if source == "archive":
         g.command(r"tar -tzf /tmp/ci-config-backup.tar.gz | grep -E '^(\./)?etc/config/firewall$' > /tmp/ci-fw-member")
-        g.command(f'read entry < /tmp/ci-fw-member; tar -xOzf /tmp/ci-config-backup.tar.gz "$entry" >{stem}/firewall')
+        g.command(f'read entry < /tmp/ci-fw-member; tar -xOzf /tmp/ci-config-backup.tar.gz "$entry" >{stem}/{raw}')
     else:
-        g.command(f"cp /etc/config/firewall {stem}/firewall")
+        g.command(f"cp /etc/config/firewall {stem}/{raw}")
     try:
-        sha = re.search(r"^([a-f0-9]{64})[ \t]", g.command(f"sha256sum {stem}/firewall"), re.M)
+        sha = re.search(r"^([a-f0-9]{64})[ \t]", g.command(f"sha256sum {stem}/{raw}"), re.M)
         opts = f"uci -q -c {stem} -P {stem}"
-        g.command(f"{opts} show firewall > {stem}/fields")
-        output = g.command(rf'''sed -n "s/^\(firewall\..*\)\.name='wan'$/\1/p" {stem}/fields''')
-        zones = re.findall(r"^(firewall\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", output, re.M)
+        g.command(f"{opts} show {raw} > {stem}/fields")
+        output = g.command(rf'''sed -n "s/^\({raw}\..*\)\.name='wan'$/\1/p" {stem}/fields''')
+        zones = re.findall(rf"^({raw}\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", output, re.M)
         if sha is None or len(zones) != 1:
             raise RuntimeError("Cannot identify a single committed WAN zone/hash in " + source)
         committed = g.command(f"{opts} get {shlex.quote(zones[0] + '.input')}")
@@ -356,7 +358,7 @@ def firewall_probe(g, source):
             raise RuntimeError("Unrecognized committed WAN input policy in " + source)
         return {"sha256": sha[1], "section": zones[0], "input": value[1]}
     finally:
-        g.command(f"rm -f {stem}/firewall {stem}/fields /tmp/ci-fw-member; rmdir {stem}")
+        g.command(f"rm -f {stem}/{raw} {stem}/fields /tmp/ci-fw-member; rmdir {stem}")
 
 
 def assert_native_backup(g, *, include_vpn, evidence):
@@ -457,8 +459,8 @@ def main(result):
             r'ip link show; ls -l /sys/class/net; '
             r'test -e /sys/class/net/eth0/device && test -e /sys/class/net/eth1/device && '
             r'uci set network.lan.ipaddr=192.0.2.1 && uci set network.wan.proto=pppoe && '
-            r'uci set firewall.@zone[1].input=REJECT && uci set system.@system[0].hostname=upgrade-ci-old && '
-            r'uci commit && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
+            r'uci set system.@system[0].hostname=upgrade-ci-old && '
+            r'uci commit network && uci commit system && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
         )
         seed_extra_config(g)
         vpn_seeded = False
@@ -470,6 +472,19 @@ def main(result):
                 result["vpn_fixture_error"] = "January VPN fixture did not become ready with the test configuration."
         except Exception as error:
             result["vpn_fixture_error"] = str(error)[:350]
+        g.command(r"mkdir -p /mnt/upgrade-test && mount -t vfat -o ro /dev/vdb /mnt/upgrade-test && "
+                  r"cp /mnt/upgrade-test/candidate.img.gz /tmp/candidate.img.gz && umount /mnt/upgrade-test", 90)
+        g.command(f"printf '%s  %s\\n' {NEW_SHA} /tmp/candidate.img.gz | sha256sum -c -")
+        check = g.command("sysupgrade -T /tmp/candidate.img.gz", 120)
+        if "Partition layout has changed" in check or "Image check failed" in check:
+            raise RuntimeError("Image check was not clean; not flashing even the disposable disk")
+        result["image_check"] = "passed without force"
+        g.command(r"sysupgrade -l | grep -q 'etc/shadow' && sysupgrade -l | grep -q 'etc/config/system'")
+        # Let the January boot hooks and TCP listeners settle before
+        # writing our WAN policy sample. They are never disabled or modified.
+        g.command("sleep 20", timeout=30)
+        g.command(r'''zone="$(uci -q show firewall | sed -n "s/^\(firewall\..*\)\.name='wan'$/\1/p")"; '''
+                  r'''test -n "$zone" && uci set "$zone.input=REJECT" && uci commit firewall''')
         result["before"] = state(g)
         if result["before"] != PRE:
             raise RuntimeError("Synthetic settings not installed")
@@ -482,15 +497,10 @@ def main(result):
         fw_evidence = result.setdefault("firewall_probes", {})
         fw_evidence["old_committed_before_backup"] = firewall_probe(g, "live")
         result["native_backup_members_verified"] = assert_native_backup(g, include_vpn=vpn_seeded, evidence=fw_evidence)
-        g.command(r"mkdir -p /mnt/upgrade-test && mount -t vfat -o ro /dev/vdb /mnt/upgrade-test && "
-                  r"cp /mnt/upgrade-test/candidate.img.gz /tmp/candidate.img.gz && umount /mnt/upgrade-test", 90)
-        g.command(f"printf '%s  %s\\n' {NEW_SHA} /tmp/candidate.img.gz | sha256sum -c -")
-        check = g.command("sysupgrade -T /tmp/candidate.img.gz", 120)
-        if "Partition layout has changed" in check or "Image check failed" in check:
-            raise RuntimeError("Image check was not clean; not flashing even the disposable disk")
-        result["image_check"] = "passed without force"
-        g.command(r"sysupgrade -l | grep -q 'etc/shadow' && sysupgrade -l | grep -q 'etc/config/system'")
         fw_evidence["old_committed_before_flash"] = firewall_probe(g, "live")
+        if any(fw_evidence[x]["input"] != "REJECT" for x in
+               ("old_committed_before_backup", "native_backup", "old_committed_before_flash")):
+            raise RuntimeError("January boot rewrote the WAN fixture before actual upgrade; no disk flashed.")
         result["stage"] = "flashing disposable copy with normal keep-settings policy"
         g.upgrade()
     finally:
