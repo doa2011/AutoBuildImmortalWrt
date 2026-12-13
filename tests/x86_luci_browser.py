@@ -257,9 +257,10 @@ class BrowserChecks:
         # Diagnose startup rather than counting the generic Status page or
         # starting a service that the candidate itself did not start.
         out = self.g.command(
-            r'i=0; while ! pgrep -x quickstart >/dev/null && [ "$i" -lt 15 ]; do i=$((i+1)); sleep 1; done; '
-            r'if pgrep -x quickstart >/dev/null; then echo __LCI_QUICKSTART__running; else echo __LCI_QUICKSTART__absent; fi',
-            timeout=25,
+            r'i=0; until pidof quickstart >/dev/null && [ -S /var/run/quickstart/local.sock ]; do '
+            r'i=$((i+1)); [ "$i" -lt 35 ] || break; sleep 1; done; '
+            r'if [ "$i" -lt 35 ]; then echo __LCI_QUICKSTART__running; else echo __LCI_QUICKSTART__absent; fi',
+            timeout=45,
         )
         running = "__LCI_QUICKSTART__running" in out.splitlines()
         if not running:
@@ -286,7 +287,14 @@ class BrowserChecks:
         page.on("pageerror", on_error)
         page.on("response", on_response)
         try:
-            resp = page.goto(self.origin + PREFIX + route, wait_until="domcontentloaded", timeout=19000)
+            target = self.origin + PREFIX + route
+            resp = page.goto(target, wait_until="domcontentloaded", timeout=19000)
+            if resp is None:
+                # The app may have navigated to this document itself after
+                # Save & Apply. Force a new document request and still
+                # require a real authenticated 200 and rendered app.
+                resp = page.goto(target + "?ci_reopen=" + secrets.token_hex(4),
+                                 wait_until="domcontentloaded", timeout=19000)
             if not resp or resp.status != 200:
                 return {"status": "FAIL", "reason": f"Page HTTP status {resp.status if resp else 'none'}"}
             if page.locator('input[name="luci_password"]').count():
@@ -326,13 +334,14 @@ class BrowserChecks:
             page.remove_listener("response", on_response)
 
     def fixture_value(self, config, section, option):
-        fld = shlex.quote(f"{config}.{section}.{option}")
-        # Isolate the on-disk package from browser session deltas.
-        # Only the named sample field is emitted to the serial report.
+        raw = "lci_ci_" + secrets.token_hex(4)
+        fld = shlex.quote(f"{raw}.{section}.{option}")
+        # Both file path and basename are private to the disposable read.
+        # UCI -P does not, by itself, suppress the global default delta path.
         cmd = (
             f'dir="$(mktemp -d /tmp/luci-readback.XXXXXX)" || exit 1; '
-            f'trap \'rm -f "$dir/{config}"; rmdir "$dir"\' EXIT; '
-            f'cp -p /etc/config/{config} "$dir"/ || exit 1; '
+            f'trap \'rm -f "$dir/{raw}"; rmdir "$dir"\' EXIT; '
+            f'test ! -e /tmp/.uci/{raw} && cp -p /etc/config/{config} "$dir/{raw}" || exit 1; '
             f'printf "\\n__LCI_VALUE__%s\\n" "$(uci -q -c "$dir" -P "$dir" get {fld} || true)"; '
         )
         out = self.g.command(cmd)
