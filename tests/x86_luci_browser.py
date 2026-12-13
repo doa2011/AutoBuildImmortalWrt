@@ -52,7 +52,7 @@ CASES.update({
     "luci-app-arpbind": ("admin/network/arpbind", "arpbind", "@arpbind[0]", "ipaddr", "text", "staged", ("192.0.2.81", "192.0.2.82"), ("@arpbind[0]", "enabled", "0")),
     "luci-app-bandix": ("admin/network/bandix/settings", "bandix", "general", "port", "text", "staged", ("8687", "8688"), None),
     "luci-app-ddns": ("admin/services/ddns", "ddns", "global", "ddns_loglines", "text", "staged", ("251", "252"), None),
-    "luci-app-dufs": ("admin/services/dufs", "dufs", "config", "render_index", "flag", "commit", None, ("config", "enabled", "0")),
+    "luci-app-dufs": ("admin/services/dufs", "dufs", "config", "path_prefix", "text", "commit", ("/luci-ci-a", "/luci-ci-b"), ("config", "enabled", "0")),
     "luci-app-lucky": ("admin/services/lucky/config", "lucky", "lucky", "delay", "text", "commit", ("8", "9"), ("lucky", "enabled", "0")),
     "luci-app-mosdns": ("admin/services/mosdns/basic", "mosdns", "config", "cache_size", "text", "commit", ("4097", "4098"), ("config", "enabled", "0")),
     "luci-app-mwan3": ("admin/network/mwan3/globals", "mwan3", "globals", "logging", "flag", "staged", None, None),
@@ -196,6 +196,56 @@ def login(page, origin, password):
         raise RuntimeError("No LuCI session cookie after the login.")
 
 
+class CheckedApplyTrace:
+    """Observe only the browser's own checked transaction, not a second RPC.
+
+    During rollback-protected apply an on-disk value is tentative until
+    confirmation. For the installed ucode controller, confirm=204 is NO_DATA,
+    despite LuCI treating it as success for its UI. Require exact HTTP 200.
+    """
+    def __init__(self, page, origin):
+        self.page, self.origin = page, origin
+        self.responses = []
+        self.checked_at = None
+        self.confirmed = False
+        self.unchecked = False
+
+    def response(self, response):
+        if response.request.method != "POST" or not response.url.startswith(self.origin + PREFIX + "admin/uci/"):
+            return
+        path = urlsplit(response.url).path.rsplit("/", 1)[-1]
+        if path not in ("apply_rollback", "apply_unchecked", "confirm"):
+            return
+        status = response.status
+        if len(self.responses) < 24:
+            self.responses.append([path, status])
+        if path == "apply_rollback" and status == 200:
+            self.checked_at = self.checked_at or time.monotonic()
+        if path == "apply_unchecked":
+            self.unchecked = True
+        if path == "confirm" and status == 200 and self.checked_at is not None:
+            self.confirmed = True
+
+    def wait(self):
+        initial_deadline = time.monotonic() + 23
+        while True:
+            if self.unchecked:
+                raise RuntimeError("Unexpected unchecked apply. Checked transaction not proven.")
+            if self.confirmed:
+                return
+            # The candidate's checked rollback is 90 seconds. If apply was
+            # accepted but confirmation never succeeds, let its rollback
+            # window expire rather than poisoning the next app's transaction.
+            deadline = self.checked_at + 96 if self.checked_at is not None else initial_deadline
+            if time.monotonic() >= deadline or (
+                self.checked_at is None and any(k == "apply_rollback" and v != 200 for k, v in self.responses)
+            ):
+                raise RuntimeError("Checked apply was not confirmed; HTTP evidence=" + str(self.responses[:8]))
+            # Sync Playwright dispatches route/response callbacks during its
+            # own calls, not during host sleeps or blocking serial commands.
+            self.page.wait_for_timeout(350)
+
+
 class BrowserChecks:
     def __init__(self, context, origin, g, session_factory=None, blocked=None):
         self.g, self.origin, self.context = g, origin, context
@@ -305,7 +355,7 @@ class BrowserChecks:
         finally:
             self.g.command("/etc/init.d/softethervpnserver disable", timeout=10)
 
-    def form(self, page, case):
+    def form(self, page, case, evidence):
         route, config, section, option, typ, mode = case[:6]
         sample, guard = case[6:] if len(case) > 6 else (None, None)
         if config == "gecoosac":
@@ -316,31 +366,62 @@ class BrowserChecks:
         oldfile = f"/tmp/luci-fixture-original-{config}"
         path = f"/etc/config/{config}"
         self.g.command(f"cp -p {path} {oldfile}", timeout=10)
+        evidence["field"] = f"{config}.{option}"
         field_selector = ",".join(
             f'[{attr}^="{prefix}cbid.{config}."][{attr}$=".{option}"]'
             for attr, prefix in (("id", ""), ("id", "widget."), ("data-widget-id", "widget."))
         )
         tag = 'input[type="checkbox"]' if typ == 'flag' else 'input:not([type="hidden"]):not([type="password"])'
+        def reveal_tab(x):
+            if x.is_visible():
+                return
+            # A page may have several "advanced" tabs; target the tab menu
+            # immediately before this field's own pane group (LuCI ui.tabs).
+            pane = x.locator("xpath=ancestor::*[@data-tab and @data-tab-title][1]")
+            if not pane.count():
+                return
+            tab = pane.get_attribute("data-tab", timeout=2500)
+            if tab and re.fullmatch(r"[a-zA-Z0-9_-]+", tab):
+                link = pane.locator("xpath=../preceding-sibling::ul[1]").locator(f'li[data-tab="{tab}"] a').first
+                if link.count():
+                    link.click(timeout=3500)
+
         def field():
-            x = page.locator(f"{tag}:is({field_selector}), :is({field_selector}) {tag}").first
+            selector = f"{tag}:is({field_selector}), :is({field_selector}) {tag}"
+            if config == "arpbind":
+                # Depending on host hints, form.Value creates a Combobox.
+                # Its custom-entry textbox is hidden until the menu opens,
+                # and is not the field's current value.
+                selector = f".cbi-dropdown:is({field_selector}), input.cbi-input-text:is({field_selector})"
+            x = page.locator(selector).first
             x.wait_for(state="attached", timeout=8000)
-            if not x.is_visible():
-                tab = x.evaluate("""el => el.closest('[data-tab]')?.dataset.tab || null""")
-                if tab and re.fullmatch(r"[a-zA-Z0-9_-]+", tab):
-                    link = page.locator(f'li[data-tab="{tab}"] a, a[data-tab="{tab}"]').first
-                    if link.is_visible():
-                        link.click(timeout=2000)
+            reveal_tab(x)
             x.wait_for(state="visible", timeout=5000)
             return x
+
+        def is_arp_combo(x):
+            return config == "arpbind" and x.evaluate("el => el.classList.contains('cbi-dropdown')")
+
         def inspect():
             x = field()
+            if is_arp_combo(x):
+                return x.evaluate("el => el.value || ''")
             return ("1" if x.is_checked() else "0") if typ == "flag" else x.input_value()
+
         def set_field(value):
             x = field()
-            if typ == "flag":
+            if is_arp_combo(x):
+                x.locator(":scope > span.open").click(timeout=4500)
+                custom = x.locator("input.create-item-input")
+                custom.fill(value, timeout=4500)
+                custom.press("Enter", timeout=4500)
+                if x.evaluate("el => el.value || ''") != value:
+                    raise RuntimeError("Combobox did not accept the synthetic address.")
+            elif typ == "flag":
                 x.set_checked(value == "1")
             else:
                 x.fill(value)
+                x.press("Tab")
         def validation_summary():
             return page.evaluate("""() => Array.from(document.querySelectorAll(
                 '.cbi-input-invalid, .cbi-value-error, .cbi-section-error, .modal .alert-message.error'))
@@ -348,7 +429,11 @@ class BrowserChecks:
                 .slice(0, 5).map(x => [x.id, x.getAttribute('data-tooltip'),
                                      x.getAttribute('title')].filter(Boolean).join(': ').slice(0, 140))""")
 
-        def save():
+        def save(phase):
+            trace = CheckedApplyTrace(page, self.origin) if mode == "commit" else None
+            if trace:
+                evidence[phase + "_apply_http"] = trace.responses
+                page.on("response", trace.response)
             try:
                 if mode == "commit" and config == "argon":
                     name = re.compile(r"^(Save current settings|保存当前设置|保存目前設定)$", re.I)
@@ -369,20 +454,30 @@ class BrowserChecks:
                 control.click(timeout=8000)
                 # If the modern Save handler is still working, do not
                 # interrupt its RPCs by loading a new tab/document yet.
-                if mode == "staged":
+                if trace:
+                    trace.wait()
+                else:
                     page.wait_for_function("""() => !document.querySelector(
                         '.cbi-page-actions .cbi-button-save.spinning')""", timeout=12000)
                 page.wait_for_timeout(450)
             except Exception as exc:
-                detail = " ".join(validation_summary()) or type(exc).__name__
-                raise RuntimeError("Save control or completion failed: " + detail) from exc
+                try:
+                    detail = " ".join(validation_summary())
+                except Exception:
+                    detail = ""
+                reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+                raise RuntimeError("Save control or completion failed: " + reason + ("; " + detail if detail else "")) from exc
+            finally:
+                if trace:
+                    page.remove_listener("response", trace.response)
 
-        def committed(value, what):
-            for _ in range(26):
-                if self.fixture_value(config, section, option) == value:
-                    return
-                time.sleep(1)
-            raise RuntimeError(what + ": no durable value after apply; validation=" + str(validation_summary()))
+        def committed(value, what, permit_absent=False):
+            for _ in range(8):
+                page.wait_for_timeout(350)
+                active = self.fixture_value(config, section, option)
+                if active == value or (permit_absent and active == ""):
+                    return active
+            raise RuntimeError(what + ": no expected durable value after confirmed apply; validation=" + str(validation_summary()))
 
         def reopen(value, what):
             opened = self.open(page, route)
@@ -397,6 +492,7 @@ class BrowserChecks:
                 raise RuntimeError(message)
 
         try:
+            evidence["phase"] = "prepare sample"
             if config == "arpbind":
                 # The factory row lacks required IP, MAC and interface. Seed a
                 # disabled inert template on the disposable guest only. This
@@ -408,6 +504,7 @@ class BrowserChecks:
                 )
                 if self.open(page, route)["status"] != "PASS":
                     raise RuntimeError("Could not open ARP form after seeding disabled test rule.")
+            evidence["phase"] = "locate original field"
             original = inspect()
             if config == "turboacc" and original != "0":
                 return {"status": "NOT TESTED", "reason": "TurboACC is not disabled in this fixture."}
@@ -415,23 +512,40 @@ class BrowserChecks:
                 value = "0" if original == "1" else "1"
             else:
                 value = next(x for x in (sample or ("-ww", "-w")) if x != original)
+            evidence["phase"] = "edit sample"
             set_field(value)
-            save()
+            evidence["phase"] = "save changed value"
+            save("changed")
             if mode == "commit":
+                evidence["phase"] = "read confirmed changed value"
                 committed(value, "Changed value")
+                evidence["changed_readback"] = True
+            evidence["phase"] = "reopen changed value"
             reopen(value, "Changed value")
+            evidence["changed_reopened"] = True
+            evidence["phase"] = "edit restoration"
             set_field(original)
-            save()
+            evidence["phase"] = "save restoration"
+            save("restored")
             if mode == "commit":
-                # Argon was reopened immediately while apply was asynchronous.
-                # Wait for the actual restored on-disk setting this time.
-                committed(original, "Restoration")
+                evidence["phase"] = "read confirmed restored value"
+                # Exact shipped form flags in these cases use optional/default
+                # 0; their GUI removes that option when turned back off. Accept
+                # absence ONLY with subsequent visible reopened default 0, and
+                # restore the original file bytes in finally regardless.
+                allow_absent = (before == original == "0" and option == "verbose" and
+                                config in ("adguardhome", "udpxy"))
+                restored = committed(before, "Restoration", permit_absent=allow_absent)
+                evidence["restored_readback"] = "default omitted" if restored != before else "exact sample value"
+            evidence["phase"] = "reopen restored value"
             reopen(original, "Restoration")
+            evidence["phase"] = "verified"
             return {"status": "PASS", "mode": mode, "field": f"{config}.{option}",
-                    "reason": "GUI Save & Apply, independent UCI readback, reopened and restored sample field." if mode == "commit" else
+                    "reason": "Checked GUI Save & Apply + browser confirm, independent UCI readback and reopen (both directions)." if mode == "commit" else
                     "GUI Save, reopened staged value and restored; not Apply or persistent reboot."}
         finally:
             self.g.command(f"uci -q revert {config} || true; cp -p {oldfile} {path} && cmp -s {oldfile} {path} && rm -f {oldfile}", timeout=10)
+            evidence["isolated_config_bytes_restored"] = True
 
     def run(self, expected, actual, files, result):
         ordered = sorted(expected | actual, key=lambda p: (PRIORITY.index(p) if p in PRIORITY else 100, p))
@@ -473,18 +587,25 @@ class BrowserChecks:
             route = CASES[pkg][0] if pkg in CASES else "admin/services/softether4-admin"
             app_context = self.session_factory() if self.session_factory else self.context
             p = app_context.new_page()
+            trace_evidence = {}
             try:
                 opened = self.open(p, route)
                 if opened["status"] != "PASS":
                     out["save"] = {"status": "NOT TESTED", "reason": "Settings page failed to open: " + opened["reason"]}
                     continue
-                out["save"] = self.form(p, CASES[pkg]) if pkg in CASES else self.softether(p)
+                out["save"] = self.form(p, CASES[pkg], trace_evidence) if pkg in CASES else self.softether(p)
             except Exception as exc:
+                phase = trace_evidence.get("phase", "setup")
+                detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
                 out["save"] = {
                     "status": "FAIL",
-                    "reason": str(exc)[:220] if isinstance(exc, RuntimeError) else type(exc).__name__ + ": GUI save fixture did not complete.",
+                    "reason": (phase + ": " + detail)[:350],
                 }
+                if trace_evidence.get("field"):
+                    out["save"]["field"] = trace_evidence["field"]
             finally:
+                if trace_evidence:
+                    out["save"]["evidence"] = trace_evidence
                 p.close()
                 if app_context is not self.context:
                     app_context.close()
@@ -558,7 +679,10 @@ def write_result(result):
     ]
     for item in result["apps"]:
         a, b = item.get("open", {}), item.get("save", {})
-        reason = "; ".join((a.get("reason", ""), b.get("field", ""), b.get("reason", ""))).replace("|", "/").replace("\n", " ")
+        open_reason = a.get("reason", "")
+        if a.get("status") == "FAIL" and item.get("pages"):
+            open_reason += " " + "; ".join(p.get("reason", "") for p in item["pages"] if p.get("status") == "FAIL")
+        reason = "; ".join((open_reason, b.get("field", ""), b.get("reason", ""))).replace("|", "/").replace("\n", " ")
         mode = " (" + b["mode"] + ")" if "mode" in b else ""
         rows.append(f"| `{item['package']}` | {a.get('status','NOT TESTED')} | {b.get('status','NOT TESTED')}{mode} | {reason} |")
     if result.get("error"):
