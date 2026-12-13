@@ -121,8 +121,13 @@ record_apk() {
     expected=noarch
     if [[ "$name" == gecoosac ]]; then expected=x86_64; fi
     meta=$("$apk" adbdump "$file")
-    grep -Fxq "  name: $name" <<<"$meta"
-    grep -Fxq "  arch: $expected" <<<"$meta"
+    if ! grep -Fxq "  name: $name" <<<"$meta" ||
+       ! grep -Fxq "  arch: $expected" <<<"$meta"; then
+        printf 'APK metadata mismatch: %s (expected name=%s arch=%s)\n' "$(basename "$file")" "$name" "$expected" >&2
+        sed -nE '/^  (name|arch|version): /p' <<<"$meta" >&2
+        return 1
+    fi
+    printf 'Verified APK: %s (%s)\n' "$name" "$expected"
     install -m 0644 "$file" "$output/"
     printf '%s\t%s\t%s\n' "$name" "$kind" "$(basename "$file")" >>"$work/sources.tsv"
 }

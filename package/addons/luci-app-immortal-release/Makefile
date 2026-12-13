@@ -5,12 +5,12 @@ PKG_NAME:=luci-app-immortal-release
 PKG_VERSION:=1.0.0
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
-PKGARCH:=all
 
 include $(INCLUDE_DIR)/package.mk
 
 define Package/$(PKG_NAME)
   SECTION:=luci
+  PKGARCH:=all
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Verified project Release firmware upgrades
