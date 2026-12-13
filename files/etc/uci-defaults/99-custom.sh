@@ -105,8 +105,8 @@ elif [ "$count" -gt 1 ]; then
         uci set network.lan.ipaddr=$CUSTOM_IP
         echo "custom router ip is $CUSTOM_IP" >> $LOGFILE
     else
-        uci set network.lan.ipaddr='192.168.100.1'
-        echo "default router ip is 192.168.100.1" >> $LOGFILE
+        uci set network.lan.ipaddr='192.168.99.1'
+        echo "default router ip is 192.168.99.1" >> $LOGFILE
     fi
 
     # PPPoE设置
@@ -133,6 +133,12 @@ uci delete ttyd.@ttyd[0].interface
 # 设置所有网口可连接 SSH
 uci set dropbear.@dropbear[0].Interface=''
 uci commit
+
+# 设置 root 默认无密码（清空 /etc/shadow 中 root 的密码哈希）
+if [ -f /etc/shadow ]; then
+    sed -i 's/^root:[^:]*:/root::/' /etc/shadow
+    echo "root password cleared (no password)" >>$LOGFILE
+fi
 
 # 设置编译作者信息
 FILE_PATH="/etc/openwrt_release"

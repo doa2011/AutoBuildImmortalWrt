@@ -33,6 +33,14 @@ else
   mkdir -p /home/build/immortalwrt/extra-packages
   cp -r /tmp/store-apk-repo/run/x86/* /home/build/immortalwrt/extra-packages/
 
+  # ===== 追加：同步 wukongdaily/store 的 x86 第三方 APK =====
+  # 提供 turboacc / luci-theme-kucat / advancedplus / gecoosac / uninstall 等
+  # 上游 apk 仓库没有的插件（保留既有软件所需）
+  echo "🔄 正在同步 wukongdaily/store x86 第三方 APK..."
+  git clone --depth=1 https://github.com/wukongdaily/store.git /tmp/store-extra-repo
+  # 不覆盖 apk 源已有的同名包，合并其余 apk/run 到 extra-packages
+  cp -rn /tmp/store-extra-repo/run/x86/* /home/build/immortalwrt/extra-packages/ 2>/dev/null || true
+
   echo "✅ Run files copied to extra-packages:"
   # 解压并拷贝apk到packages目录
   sh shell/apk-prepare-packages.sh

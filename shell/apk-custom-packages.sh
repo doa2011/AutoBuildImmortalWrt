@@ -191,3 +191,19 @@
 #CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-i18n-wifischedule-zh-cn"
 #CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-i18n-xinetd-zh-cn"
 #CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-i18n-xlnetacc-zh-cn"
+
+# ===================== 保留既有软件（自动生成追加配置 2026-12-13） =====================
+# 目标：ImmortalWrt 25.12.2 最新固件 + 保留设备原有软件
+# 来源分级：B=上游已适配  C=ImmortalWrt官方源  DOCKER=容器  STORE=wukongdaily/store源
+# 依赖(kmod/lib/zoneinfo 等)由包管理器自动拉入，无需逐条列出；中文包已按应用配对。
+
+# [B] 上游已适配（apk-custom 原注释项 / wukongdaily/apk 源）
+CUSTOM_PACKAGES="$CUSTOM_PACKAGES bandix bash geoview hysteria ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun luci-app-bandix luci-app-lucky luci-app-mosdns luci-app-partexp luci-app-passwall luci-app-quickstart luci-app-rtp2httpd luci-app-ssr-plus luci-app-store luci-compat luci-i18n-arpbind-zh-cn luci-i18n-bandix-zh-cn luci-i18n-banip-zh-cn luci-i18n-ddns-zh-cn luci-i18n-https-dns-proxy-zh-cn luci-i18n-mosdns-zh-cn luci-i18n-mwan3-zh-cn luci-i18n-partexp-zh-cn luci-i18n-passwall-zh-cn luci-i18n-quickstart-zh-cn luci-i18n-rtp2httpd-zh-cn luci-i18n-rustdesk-server-zh-cn luci-i18n-samba4-zh-cn luci-i18n-udpxy-zh-cn luci-i18n-uhttpd-zh-cn luci-i18n-upnp-zh-cn luci-i18n-vlmcsd-zh-cn luci-i18n-wol-zh-cn luci-i18n-zerotier-zh-cn luci-proto-wireguard luci-theme-aurora lucky naiveproxy sing-box unzip xray-core"
+
+# [C] ImmortalWrt 25.12 官方源可安装
+CUSTOM_PACKAGES="$CUSTOM_PACKAGES adguardhome appfilter avahi-dbus-daemon banip btrfs-progs chinadns-ng coreutils dbus ddns-scripts ddns-scripts-services dns2socks dns2tcp docker docker-compose dufs etherwake haproxy https-dns-proxy igmpproxy iperf3 ipt2socks jq luci-app-adguardhome luci-app-arpbind luci-app-banip luci-app-ddns luci-app-diskman luci-app-dockerman luci-app-dufs luci-app-filemanager luci-app-https-dns-proxy luci-app-mwan3 luci-app-rustdesk-server luci-app-samba4 luci-app-syncdial luci-app-ttyd luci-app-udpxy luci-app-uhttpd luci-app-upnp luci-app-vlmcsd luci-app-wol luci-app-zerotier luci-i18n-dockerman-zh-cn luci-i18n-dufs-zh-cn luci-lua-runtime mdadm microsocks miniupnpd-nftables mosdns mwan3 nping parted redsocks2 rtp2httpd rustdesk-server samba4-server shadow-tls shadowsocks-rust-sslocal shadowsocks-rust-ssmanager shadowsocks-rust-ssserver shadowsocks-rust-ssservice shadowsocks-rust-ssurl simple-obfs-client smartd smartmontools softethervpn-base softethervpn-server tcping trojan ttyd tuic-client ucode-mod-lua udpxy v2ray-geoip v2ray-geosite v2ray-plugin vlmcsd wireguard-tools xray-plugin xupnpd zerotier"
+
+# [DOCKER] docker/docker-compose/luci-app-dockerman 及其中文包已在上面 [C] 组包含
+
+# [STORE] wukongdaily/store x86 apk 源（需 build25.sh 同步拉取，见该文件改动）
+CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac luci-app-turboacc luci-app-uninstall luci-theme-kucat"
