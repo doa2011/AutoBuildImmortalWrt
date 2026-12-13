@@ -33,7 +33,28 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends aria2 build-essential bison clang flex gawk gettext git gcc-multilib g++-multilib libncurses-dev libssl-dev libzstd-dev python3-setuptools rsync swig unzip wget zlib1g-dev zstd
       - name: Resolve add-on packages for 25.12.2 x86-64
-        run: bash shell/x86-luci-addons-25.12.2.sh "$RUNNER_TEMP/x86-extra-apks"
+        id: resolve_addons
+        run: |
+          set -euo pipefail
+          logfile="$RUNNER_TEMP/x86-addons-sdk.log"
+          if ! bash shell/x86-luci-addons-25.12.2.sh "$RUNNER_TEMP/x86-extra-apks" >"$logfile" 2>&1; then
+            {
+              grep -a -inE 'fatal error:|(^|[^[:alpha:]])error:|not found|undefined reference|No rule to make|expected one .*APK|missing dependencies' "$logfile" | tail -n 45 || true
+              printf '\n--- Last 150 lines ---\n'
+              tail -n 150 "$logfile"
+            } | cut -c1-600 >"$RUNNER_TEMP/x86-addon-failure.txt"
+            cat "$RUNNER_TEMP/x86-addon-failure.txt"
+            exit 1
+          fi
+          tail -n 25 "$logfile"
+      - name: Save SDK failure details
+        if: failure() && steps.resolve_addons.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86-25.12.2-sdk-failure-details
+          path: ${{ runner.temp }}/x86-addon-failure.txt
+          if-no-files-found: warn
+          retention-days: 5
       - name: Build an isolated x86-64 EFI image
         env:
           IMAGEBUILDER: immortalwrt/imagebuilder@sha256:7ea93e502bfe8b09f3a0d8f8b7d3d244ecc0fbcd5207cf264abf79f5ef9b925e
