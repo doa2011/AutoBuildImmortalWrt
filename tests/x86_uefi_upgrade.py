@@ -336,28 +336,34 @@ def extra_state(g, *, include_vpn):
 def seed_committed_wan(g):
     """Write a synthetic policy to the OLD disposable VM, never the target."""
     path = "/tmp/ci-wanseed"
-    package = "ciwan_" + secrets.token_hex(4)
-    uci = f"uci -q -c {path} -P {path}"
-    g.command(f"umask 077; mkdir -p {path}; test ! -e /tmp/.uci/{package} && "
-              f"cp -p /etc/config/firewall {path}/{package}")
+    source = "ciwan_" + secrets.token_hex(4)
+    seeded = "ciwan_" + secrets.token_hex(4)
+    opts = f"uci -q -c {path}"
+    g.command(f"umask 077; mkdir -p {path}; test ! -e /tmp/.uci/{source} && "
+              f"test ! -e /tmp/.uci/{seeded} && cp -p /etc/config/firewall {path}/{source}")
     try:
         out = g.command(
-            rf'''{uci} show {package} | sed -n "s/^\({package}\..*\)\.name='wan'$/\1/p"''')
-        zones = re.findall(rf"^({package}\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", out, re.M)
-        if len(zones) != 1:
-            raise RuntimeError("January has no unique named WAN zone to seed")
-        section = zones[0]
-        g.command(f"{uci} set {shlex.quote(section + '.input=REJECT')} && {uci} commit {package}")
-        probe = g.command(f"{uci} get {shlex.quote(section + '.input')}")
-        if "REJECT" not in probe.splitlines():
-            raise RuntimeError("The isolated January policy seed failed")
-        # This is equivalent to planting a config file on the test VM's
-        # old disk. Do not carry the test-only UCI delta into actual sysupgrade.
+            rf'''{opts} show {source} | sed -n "s/^\({source}\..*\)\.name='wan'$/\1/p"''')
+        matches = re.findall(rf"^{source}\.@zone\[(\d+)\]$", out, re.M)
+        if len(matches) != 1:
+            raise RuntimeError("Exact stock January image has no unique anonymous WAN zone")
+        i = int(matches[0])
+        # Change only the input policy for that one anonymous zone on a
+        # synthetic fixture, without relying on the old UCI delta/commit path.
+        awk = ('$1=="config"{want=($2=="zone"&&n++==idx)} '
+               '$1=="option"&&$2=="input"&&want{$0="\toption input REJECT"; changed++} '
+               '{print} END{if(changed!=1)exit 8}')
+        g.command(f"awk -v idx={i} {shlex.quote(awk)} {path}/{source} >{path}/{seeded}")
+        sel = shlex.quote(f"{seeded}.@zone[{i}]")
+        name = g.command(f"{opts} get {sel}.name")
+        probe = g.command(f"{opts} get {sel}.input")
+        if "wan" not in name.splitlines() or "REJECT" not in probe.splitlines():
+            raise RuntimeError("The independently parsed January policy seed failed")
         g.command("uci -q revert firewall || true")
-        g.command(f"cp -p {path}/{package} /etc/config/.ci-firewall "
+        g.command(f"cp -p {path}/{seeded} /etc/config/.ci-firewall "
                   "&& mv -f /etc/config/.ci-firewall /etc/config/firewall")
     finally:
-        g.command(f"rm -f {path}/{package}; rmdir {path}")
+        g.command(f"rm -f {path}/{source} {path}/{seeded}; rmdir {path}")
 
 
 def firewall_probe(g, source):
@@ -373,7 +379,7 @@ def firewall_probe(g, source):
         g.command(f"cp /etc/config/firewall {stem}/{raw}")
     try:
         sha = re.search(r"^([a-f0-9]{64})[ \t]", g.command(f"sha256sum {stem}/{raw}"), re.M)
-        opts = f"uci -q -c {stem} -P {stem}"
+        opts = f"uci -q -c {stem}"
         g.command(f"{opts} show {raw} > {stem}/fields")
         output = g.command(rf'''sed -n "s/^\({raw}\..*\)\.name='wan'$/\1/p" {stem}/fields''')
         zones = re.findall(rf"^({raw}\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", output, re.M)
