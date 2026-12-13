@@ -64,9 +64,13 @@ class Guest:
             "-drive", f"if=none,id=system,format=raw,file={VM / disk}",
             "-device", "virtio-blk-pci,drive=system,bootindex=1",
             "-netdev", "hubport,id=wan,hubid=1",
-            "-device", "e1000,netdev=wan,mac=52:54:00:00:52:10",
             "-netdev", lan_netdev,
-            "-device", "e1000,netdev=lan,mac=52:54:00:00:52:11",
+            # The fresh factory config assigns the first PCI NIC (eth0) to br-lan.
+            # Keep PCI order/MACs stable and only connect the LAN NIC to loopback.
+            "-device", ("e1000,netdev=lan,mac=52:54:00:00:52:10" if luci_port else
+                        "e1000,netdev=wan,mac=52:54:00:00:52:10"),
+            "-device", ("e1000,netdev=wan,mac=52:54:00:00:52:11" if luci_port else
+                        "e1000,netdev=lan,mac=52:54:00:00:52:11"),
         ]
         if include_carrier:
             args += ["-drive", f"if=none,id=carrier,format=raw,file={VM / 'carrier.img'},readonly=on",
@@ -224,8 +228,13 @@ def seed_extra_config(g):
     changes = " && ".join("uci set " + shlex.quote(path + "=" + value)
                           for path, value in EXTRA_UCI.values())
     g.command(changes + " && uci commit dhcp && uci commit network")
-    g.command(f"test -x /etc/init.d/cron && /etc/init.d/cron disable && "
-              f"test -x {VPN_INIT} && {VPN_INIT} enable && test -x {VPN_CMD}")
+    g.command("test -x /etc/init.d/cron && /etc/init.d/cron disable")
+
+
+def seed_vpn_config(g):
+    g.command(f"test -x {VPN_INIT} && {VPN_INIT} enable && test -x {VPN_CMD}")
+    # rc.common enable creates startup links, not a running process.
+    g.command(f"pidof vpnserver >/dev/null || timeout 15 {VPN_INIT} start </dev/null >/dev/null 2>&1")
     vpn_ready(g, required=True)
     # Ask the real January 4.x server to generate valid config, not a handwritten config stub.
     # The hub credential below is fake, only used within the disposable offline VM.
@@ -241,7 +250,7 @@ def seed_extra_config(g):
     vpn_ready(g, required=True)
 
 
-def extra_state(g):
+def extra_state(g, *, include_vpn):
     opts = "; ".join(rf'printf "\nCI_SETTING_{key}=%s\n" "$(uci -q get {shlex.quote(path)})"'
                      for key, (path, _) in EXTRA_UCI.items())
     out = g.command(opts)
@@ -250,7 +259,7 @@ def extra_state(g):
         raise RuntimeError("Unparseable UCI fixture state")
     # SoftEther writes runtime timestamps/auxiliary values. Compare supported behavior
     # and known fields, not the raw bytes of a running daemon's configuration.
-    ready = vpn_ready(g, required=False)
+    ready = vpn_ready(g, required=False) if include_vpn else False
     probes = {
         "cron_autostart_disabled": "test -x /etc/init.d/cron && ! /etc/init.d/cron enabled",
         "softether_autostart_enabled": f"test -x {VPN_INIT} && {VPN_INIT} enabled",
@@ -264,18 +273,22 @@ def extra_state(g):
             f"netstat -lnt | grep -Eq ':{VPN_PORT}[[:space:]]'" if ready else "false"),
     }
     for key, probe in probes.items():
+        if not include_vpn and key.startswith("softether_"):
+            continue
         probe_out = g.command(f"if {probe}; then echo CI_PROBE_OK; else echo CI_PROBE_FAILED; fi", timeout=40)
         pairs[key] = "yes" if "CI_PROBE_OK" in probe_out.splitlines() else "no"
     return pairs
 
 
-def assert_native_backup(g):
+def assert_native_backup(g, *, include_vpn):
     # No custom sysupgrade keep file or manual copy is added by the harness.
     # This independently verifies the exact January image's native backup chooses them.
     members = (
         "etc/config/network", "etc/config/system", "etc/config/firewall", "etc/config/dhcp",
-        "etc/shadow", VPN_CONF.lstrip("/"), "etc/uci-defaults/10_disable_services",
+        "etc/shadow", "etc/uci-defaults/10_disable_services",
     )
+    if include_vpn:
+        members += (VPN_CONF.lstrip("/"),)
     checks = " && ".join(f"grep -Fxq -- {shlex.quote(f)} /tmp/ci-archive-members" for f in members)
     g.command(
         "umask 077; sysupgrade --create-backup /tmp/ci-config-backup.tar.gz && "
@@ -366,14 +379,25 @@ def main(result):
             r'uci commit && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
         )
         seed_extra_config(g)
+        vpn_seeded = False
+        try:
+            seed_vpn_config(g)
+            vpn_seeded = all(value == "yes" for key, value in extra_state(g, include_vpn=True).items()
+                             if key.startswith("softether_"))
+            if not vpn_seeded:
+                result["vpn_fixture_error"] = "January VPN fixture did not become ready with the test configuration."
+        except Exception as error:
+            result["vpn_fixture_error"] = str(error)[:350]
         result["before"] = state(g)
         if result["before"] != PRE:
             raise RuntimeError("Synthetic settings not installed")
-        result["extra_configuration_before"] = extra_state(g)
+        expected_extra = {key: value for key, value in EXTRA_EXPECTED.items()
+                          if vpn_seeded or not key.startswith("softether_")}
+        result["extra_configuration_before"] = extra_state(g, include_vpn=vpn_seeded)
         result["preservation_exclusions"] = CONFIG_EXCLUSIONS.copy()
-        if result["extra_configuration_before"] != EXTRA_EXPECTED:
+        if result["extra_configuration_before"] != expected_extra:
             raise RuntimeError("Synthetic DHCP, startup or SoftEther settings did not take effect on January firmware")
-        result["native_backup_members_verified"] = assert_native_backup(g)
+        result["native_backup_members_verified"] = assert_native_backup(g, include_vpn=vpn_seeded)
         g.command(r"mkdir -p /mnt/upgrade-test && mount -t vfat -o ro /dev/vdb /mnt/upgrade-test && "
                   r"cp /mnt/upgrade-test/candidate.img.gz /tmp/candidate.img.gz && umount /mnt/upgrade-test", 90)
         g.command(f"printf '%s  %s\\n' {NEW_SHA} /tmp/candidate.img.gz | sha256sum -c -")
@@ -400,15 +424,15 @@ def main(result):
         g.command("grep -Fq 'Preserved upgrade: skipped factory defaults' /etc/config/uci-defaults-log.txt")
         g.command("test -s /usr/share/luci/menu.d/luci-app-softether4-admin.json && "
                   "test -s /usr/share/luci/menu.d/luci-app-immortal-release.json")
-        result["extra_configuration_after"] = extra_state(g)
+        result["extra_configuration_after"] = extra_state(g, include_vpn=vpn_seeded)
         result["changed"] = {k: [PRE[k], result["after"][k]] for k in PRE
                              if k != "version" and PRE[k] != result["after"][k]}
         result["changed"].update({k: [v, result["extra_configuration_after"][k]]
-                                  for k, v in EXTRA_EXPECTED.items()
+                                  for k, v in expected_extra.items()
                                   if v != result["extra_configuration_after"][k]})
         result["backup_restored"] = not result["changed"]
         result["stage"] = "upgraded boot and package checks complete"
-        return 1 if result["changed"] else 0
+        return 1 if result["changed"] or not vpn_seeded else 0
     finally:
         g.close()
 
