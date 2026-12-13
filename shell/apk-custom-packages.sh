@@ -194,7 +194,7 @@
 
 # ===================== 保留既有软件（自动生成追加配置 2026-12-13） =====================
 # 目标：ImmortalWrt 25.12.2 最新固件 + 保留设备原有软件
-# 来源分级：B=上游已适配  C=ImmortalWrt官方源  DOCKER=容器  STORE=wukongdaily/store源
+# 来源分级：B=上游已适配  C=ImmortalWrt官方源  DOCKER=容器
 # 依赖(kmod/lib/zoneinfo 等)由包管理器自动拉入，无需逐条列出；中文包已按应用配对。
 
 # [B] 上游已适配（apk-custom 原注释项 / wukongdaily/apk 源）
@@ -205,5 +205,7 @@ CUSTOM_PACKAGES="$CUSTOM_PACKAGES adguardhome appfilter avahi-dbus-daemon banip 
 
 # [DOCKER] docker/docker-compose/luci-app-dockerman 及其中文包已在上面 [C] 组包含
 
-# [STORE] wukongdaily/store x86 apk 源（需 build25.sh 同步拉取，见该文件改动）
-CUSTOM_PACKAGES="$CUSTOM_PACKAGES luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac luci-app-turboacc luci-app-uninstall luci-theme-kucat"
+# [已移除] 以下 6 个包来自 wukongdaily/store，但该仓库只有 24.10 的 IPK，25.12 APK 源未适配：
+#   luci-app-advancedplus luci-i18n-advancedplus-zh-cn luci-app-gecoosac
+#   luci-app-turboacc luci-app-uninstall luci-theme-kucat
+# 25.12 CI 实测报 no such package，已从配置移除（可用 luci-theme-argon 替代 kucat）。
