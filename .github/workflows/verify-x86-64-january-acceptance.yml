@@ -13,8 +13,8 @@ concurrency:
   group: immortalwrt-x86-acceptance-${{ github.ref }}
   cancel-in-progress: true
 env:
-  SOURCE_RUN_ID: '49143270338'
-  SOURCE_HEAD_SHA: 692bb70e7e37fd04b0ae5bb19ec9a73be060e474
+  SOURCE_RUN_ID: '49148294355'
+  SOURCE_HEAD_SHA: 597e56138857603398d87b06a8bd3be18e8d7039
   SOURCE_ARTIFACT: ImmortalWrt-25.12.2-x86-64-EFI-Release-r1-test
 jobs:
   candidate:
@@ -91,10 +91,10 @@ jobs:
       - name: Exercise LuCI routes and safe configuration persistence
         if: matrix.scenario == 'luci'
         run: .luci-test/bin/python -u tests/x86_luci_browser.py --manifest input/immortalwrt-25.12.2-x86-64-generic.manifest
-      - name: Upgrade the exact January firmware with settings kept
+      - name: Verify fresh SoftEther/updater and upgrade exact January firmware
         if: matrix.scenario == 'january'
         env:
-          IWRT_JANUARY_ONLY: '1'
+          IWRT_JANUARY_ONLY: '0'
         run: python3 -u tests/x86_uefi_upgrade.py
       - name: Upload per-scenario test evidence
         if: always()

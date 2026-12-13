@@ -427,14 +427,20 @@ def rpc(g, obj, method, args):
 
 
 def fresh_ui(g, result):
-    g.command("i=0; until ubus list softether4-admin | grep -qx softether4-admin "
+    g.command("i=0; until ip -4 addr show br-lan | grep -q '192.168.99.1' "
+              "&& ubus list softether4-admin | grep -qx softether4-admin "
               "&& ubus list immortal_release | grep -qx immortal_release; do "
               "i=$((i+1)); [ $i -lt 45 ] || exit 1; sleep 1; done", timeout=55)
+    g.command("sleep 3; ubus list softether4-admin | grep -qx softether4-admin")
     status = rpc(g, "softether4-admin", "status", {})
     assert status.get("installed") and not status.get("running") and not status.get("enabled"), status
-    assert rpc(g, "softether4-admin", "service", {"action": "start"}).get("ok")
-    g.command("i=0; until pidof vpnserver >/dev/null && netstat -lnt | grep -q ':5555 '; do "
-              "i=$((i+1)); [ $i -lt 30 ] || exit 1; sleep 1; done", timeout=45)
+    start = rpc(g, "softether4-admin", "service", {"action": "start"})
+    assert start.get("ok") and start.get("message") == "service_queued", start
+    g.command("i=0; until [ ! -d /var/run/softether4-admin.service.lock ] && "
+              "pidof vpnserver >/dev/null && netstat -lnt | grep -q ':5555 '; do "
+              "i=$((i+1)); [ $i -lt 55 ] || exit 1; sleep 1; done", timeout=65)
+    live = rpc(g, "softether4-admin", "status", {})
+    assert live.get("running") and live.get("last_service_result") == "applied", live
     # These are synthetic credentials on a disposable QEMU disk with no host or WAN link.
     admin = "UpgradeCiAdmin2026!"
     credential = "UpgradeCiVpn2026!"
@@ -451,8 +457,18 @@ def fresh_ui(g, result):
     manage("create_user", password=admin, hub="CI_ONLY", user="ci-only-user")
     manage("user_password", password=admin, hub="CI_ONLY", user="ci-only-user", secret=credential)
     assert "ci-only-user" in manage("users", password=admin, hub="CI_ONLY").get("output", "")
-    assert rpc(g, "softether4-admin", "service", {"action": "stop"}).get("ok")
+    stop = rpc(g, "softether4-admin", "service", {"action": "stop"})
+    assert stop.get("ok") and stop.get("message") == "service_queued", stop
+    g.command("i=0; until [ ! -d /var/run/softether4-admin.service.lock ] && "
+              "! pidof vpnserver >/dev/null && ! netstat -lnt | grep -q ':5555 '; do "
+              "i=$((i+1)); [ $i -lt 55 ] || exit 1; sleep 1; done", timeout=65)
+    stopped = rpc(g, "softether4-admin", "status", {})
+    assert not stopped.get("running") and stopped.get("last_service_result") == "applied", stopped
+    result["softether_ui_rpc"] = "start/stop, admin password, virtual hub, VPN user/password and listing"
+    g.command("test -x /bin/stat")
     updater = rpc(g, "immortal_release", "status", {})
+    g.command(r'''test ! -L /tmp/immortal-release && test "$(/bin/stat -c '%u:%a' /tmp/immortal-release)" = 0:700''')
+    result["release_updater_stat"] = "packaged /bin/stat; directory is owned by root and mode 0700"
     assert updater.get("current") == BUILD_ID and updater.get("phase") == "idle", updater
     assert rpc(g, "immortal_release", "flash", {"confirmation": BUILD_ID, "backup_ack": False}).get("ok") is False
     result["softether_ui_rpc"] = "service, admin password, virtual hub, user password, user listing"
