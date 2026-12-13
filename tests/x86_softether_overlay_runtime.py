@@ -1,5 +1,5 @@
 """Verify a proposed lifecycle patch only in a throwaway QEMU overlay."""
-import base64
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -18,12 +18,10 @@ def changed(g, action):
 
 def probe(g, result):
     g.boot()
-    data = base64.b64encode(PAYLOAD.read_bytes()).decode("ascii")
-    g.command("umask 077; : >/tmp/ci-plugin.b64")
-    for i in range(0, len(data), 500):
-        g.command("printf '%s' " + shlex.quote(data[i:i+500]) + " >>/tmp/ci-plugin.b64")
-    g.command(f"base64 -d /tmp/ci-plugin.b64 >/tmp/ci-plugin && sh -n /tmp/ci-plugin && "
-              f"cat /tmp/ci-plugin >{PLUGIN} && rm -f /tmp/ci-plugin /tmp/ci-plugin.b64")
+    expected = hashlib.sha256(PAYLOAD.read_bytes()).hexdigest()
+    g.command("mkdir -p /mnt/ci-patch && mount -t vfat -o ro /dev/vdb /mnt/ci-patch")
+    g.command(f"printf '%s  %s\\n' {expected} /mnt/ci-patch/overlay.sh | sha256sum -c -")
+    g.command(f"sh -n /mnt/ci-patch/overlay.sh && cat /mnt/ci-patch/overlay.sh >{PLUGIN} && umount /mnt/ci-patch")
     # Initial image boot can restart rpcd once while installing defaults.
     g.command(r"""i=0; until ip -4 addr show br-lan | grep -q '192\.168\.99\.1' &&
                   ubus list softether4-admin | grep -qx softether4-admin; do
@@ -67,7 +65,7 @@ def probe(g, result):
 if __name__ == "__main__":
     code, vars_template = ovmf()
     shutil.copyfile(vars_template, Path("vm/vars.fd"))
-    guest = Guest("softether-overlay", code, False, disk="fresh.img")
+    guest = Guest("softether-overlay", code, True, disk="fresh.img")
     result = {}
     rc = 0
     try:

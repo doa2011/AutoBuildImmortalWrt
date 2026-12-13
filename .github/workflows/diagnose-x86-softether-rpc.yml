@@ -27,8 +27,11 @@ jobs:
           SOURCE_HEAD_SHA: e6884283ce1aef3e0631ccf172f4ad1b50d08df6
         run: |
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf mtools
           bash tests/prepare_x86_acceptance.sh luci
+          truncate -s 4M vm/carrier.img
+          mformat -i vm/carrier.img ::
+          mcopy -i vm/carrier.img tests/fixtures/softether-lifecycle-proposed.sh ::/overlay.sh
           python3 -u tests/x86_softether_overlay_runtime.py
       - uses: actions/upload-artifact@v4
         if: always()
