@@ -83,8 +83,13 @@ if (( build_advanced )); then
 fi
 
 # SDK feeds.conf.default belongs to this release and pins the package sources.
-./scripts/feeds update luci packages
-./scripts/feeds install luci-base luci-compat coreutils
+# base supplies target libcap and lua/host, which are not in packages/luci.
+./scripts/feeds update base luci packages
+./scripts/feeds install libcap lua openssl-util coreutils luci-base luci-compat firewall4 kmod-nft-fullcone
+test -f package/feeds/base/libcap/Makefile || {
+    echo "SDK base feed did not install target libcap" >&2
+    exit 1
+}
 {
     printf '%s\n' 'CONFIG_ALL_NONSHARED=n' 'CONFIG_ALL_KMODS=n' 'CONFIG_ALL=n'
     printf 'CONFIG_PACKAGE_%s=m\n' "${requested[@]}"
