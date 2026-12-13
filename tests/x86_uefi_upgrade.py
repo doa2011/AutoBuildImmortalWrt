@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import selectors
 import shutil
 import subprocess
@@ -165,6 +166,33 @@ def state(g):
     return pairs
 
 
+def seed_committed_wan(g):
+    """Write a synthetic policy to the OLD disposable VM, never the target."""
+    path = "/tmp/ci-wanseed"
+    package = "ciwan_" + secrets.token_hex(4)
+    uci = f"uci -q -c {path} -P {path}"
+    g.command(f"umask 077; mkdir -p {path}; test ! -e /tmp/.uci/{package} && "
+              f"cp -p /etc/config/firewall {path}/{package}")
+    try:
+        out = g.command(
+            rf'''{uci} show {package} | sed -n "s/^\({package}\..*\)\.name='wan'$/\1/p"''')
+        zones = re.findall(rf"^({package}\.(?:[a-zA-Z0-9_]+|@zone\[\d+\]))$", out, re.M)
+        if len(zones) != 1:
+            raise RuntimeError("January has no unique named WAN zone to seed")
+        section = zones[0]
+        g.command(f"{uci} set {shlex.quote(section + '.input=REJECT')} && {uci} commit {package}")
+        probe = g.command(f"{uci} get {shlex.quote(section + '.input')}")
+        if "REJECT" not in probe.splitlines():
+            raise RuntimeError("The isolated January policy seed failed")
+        # This is equivalent to planting a config file on the test VM's
+        # old disk. Do not carry the test-only UCI delta into actual sysupgrade.
+        g.command("uci -q revert firewall || true")
+        g.command(f"cp -p {path}/{package} /etc/config/.ci-firewall "
+                  "&& mv -f /etc/config/.ci-firewall /etc/config/firewall")
+    finally:
+        g.command(f"rm -f {path}/{package}; rmdir {path}")
+
+
 def rpc(g, obj, method, args):
     import shlex
     msg = shlex.quote(json.dumps(args, separators=(",", ":")))
@@ -214,7 +242,11 @@ def fresh_ui(g, result):
               "i=$((i+1)); [ $i -lt 55 ] || exit 1; sleep 1; done", timeout=65)
     stopped = rpc(g, "softether4-admin", "status", {})
     assert not stopped.get("running") and stopped.get("last_service_result") == "applied", stopped
+    result["softether_ui_rpc"] = "start/stop, admin password, virtual hub, VPN user/password and listing"
+    g.command("test -x /bin/stat")
     updater = rpc(g, "immortal_release", "status", {})
+    g.command(r'''test ! -L /tmp/immortal-release && test "$(/bin/stat -c '%u:%a' /tmp/immortal-release)" = 0:700''')
+    result["release_updater_stat"] = "packaged /bin/stat; directory is owned by root and mode 0700"
     assert updater.get("current") == BUILD_ID and updater.get("phase") == "idle", updater
     assert rpc(g, "immortal_release", "flash", {"confirmation": BUILD_ID, "backup_ack": False}).get("ok") is False
     result["softether_ui_rpc"] = "service, admin password, virtual hub, user password, user listing"
@@ -251,12 +283,9 @@ def main(result):
             r'ip link show; ls -l /sys/class/net; '
             r'test -e /sys/class/net/eth0/device && test -e /sys/class/net/eth1/device && '
             r'uci set network.lan.ipaddr=192.0.2.1 && uci set network.wan.proto=pppoe && '
-            r'uci set firewall.@zone[1].input=REJECT && uci set system.@system[0].hostname=upgrade-ci-old && '
-            r'uci commit && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
+            r'uci set system.@system[0].hostname=upgrade-ci-old && '
+            r'uci commit network && uci commit system && sed -i "s/^root:[^:]*:/root:!upgrade-ci-marker:/" /etc/shadow'
         )
-        result["before"] = state(g)
-        if result["before"] != PRE:
-            raise RuntimeError("Synthetic settings not installed")
         g.command(r"mkdir -p /mnt/upgrade-test && mount -t vfat -o ro /dev/vdb /mnt/upgrade-test && "
                   r"cp /mnt/upgrade-test/candidate.img.gz /tmp/candidate.img.gz && umount /mnt/upgrade-test", 90)
         g.command(f"printf '%s  %s\\n' {NEW_SHA} /tmp/candidate.img.gz | sha256sum -c -")
@@ -265,6 +294,11 @@ def main(result):
             raise RuntimeError("Image check was not clean; not flashing even the disposable disk")
         result["image_check"] = "passed without force"
         g.command(r"sysupgrade -l | grep -q 'etc/shadow' && sysupgrade -l | grep -q 'etc/config/system'")
+        g.command("sleep 35", timeout=50)
+        seed_committed_wan(g)
+        result["before"] = state(g)
+        if result["before"] != PRE:
+            raise RuntimeError("Synthetic settings not installed")
         result["stage"] = "flashing disposable copy with normal keep-settings policy"
         g.upgrade()
     finally:

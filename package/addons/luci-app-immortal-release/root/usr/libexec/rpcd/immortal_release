@@ -26,7 +26,7 @@ reply() {
 }
 ensure_dir() {
 	[ -d "$ROOT" ] || mkdir -m 700 "$ROOT" 2>/dev/null || [ -d "$ROOT" ] || return 1
-	[ ! -L "$ROOT" ] && [ "$(/usr/bin/stat -c '%u:%a' "$ROOT")" = '0:700' ]
+	[ ! -L "$ROOT" ] && [ "$(/bin/stat -c '%u:%a' "$ROOT")" = '0:700' ]
 }
 write_state() {
 	local phase="$1" code="$2" now v tag size hash

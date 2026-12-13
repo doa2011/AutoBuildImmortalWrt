@@ -183,8 +183,8 @@ esac
 
     def test_state_fails_closed_when_packaged_stat_is_missing(self):
         source = self.exe.read_text()
-        self.assertIn('/usr/bin/stat -c', source)
-        self.exe.write_text(source.replace('/usr/bin/stat', str(self.d/'missing-stat')))
+        self.assertIn('/bin/stat -c', source)
+        self.exe.write_text(source.replace('/bin/stat', str(self.d/'missing-stat')))
         self.assertEqual(self.rpc('status')['code'], 'state_error')
         self.exe.write_text(source)
         self.assertEqual(self.rpc('status')['phase'], 'idle')
