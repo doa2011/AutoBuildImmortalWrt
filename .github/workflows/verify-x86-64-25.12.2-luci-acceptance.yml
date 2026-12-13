@@ -76,6 +76,10 @@ jobs:
           run-id: ${{ env.SOURCE_RUN_ID }}
       - name: Install isolated VM dependencies
         run: |
+          # The ephemeral runner needs only Ubuntu packages; Playwright also invokes apt-get.
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' 'Dir::Etc::sourceparts "-";' |
+            sudo tee /etc/apt/apt.conf.d/99-iwrt-ci-ubuntu-only >/dev/null
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools
       - name: Prepare scenario disk and verify firmware checksums

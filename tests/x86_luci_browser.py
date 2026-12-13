@@ -261,7 +261,12 @@ class BrowserChecks:
             r'if pgrep -x quickstart >/dev/null; then echo __LCI_QUICKSTART__running; else echo __LCI_QUICKSTART__absent; fi',
             timeout=25,
         )
-        return "__LCI_QUICKSTART__running" in out.splitlines()
+        running = "__LCI_QUICKSTART__running" in out.splitlines()
+        if not running:
+            self.g.command(r'/etc/init.d/quickstart enabled && echo CI_QS_ENABLED || echo CI_QS_DISABLED', timeout=10)
+            self.g.command(r'test -S /var/run/quickstart/local.sock && echo CI_QS_SOCKET || echo CI_QS_NO_SOCKET', timeout=10)
+            self.g.command(r"ubus call service list '{\"name\":\"quickstart\"}'; logread -e quickstart | tail -n 8", timeout=10)
+        return running
 
     def open(self, page, route):
         errors, broken = [], []
@@ -413,6 +418,10 @@ class BrowserChecks:
             if is_arp_combo(x):
                 x.locator(":scope > span.open").click(timeout=4500)
                 custom = x.locator("input.create-item-input")
+                # Ambiguous or absent custom inputs should fail with a
+                # specific diagnostic instead of a generic Playwright Error.
+                if custom.count() != 1:
+                    raise RuntimeError(f"ARP address dropdown has {custom.count()} custom inputs.")
                 custom.fill(value, timeout=4500)
                 custom.press("Enter", timeout=4500)
                 if x.evaluate("el => el.value || ''") != value:
@@ -471,11 +480,11 @@ class BrowserChecks:
                 if trace:
                     page.remove_listener("response", trace.response)
 
-        def committed(value, what, permit_absent=False):
+        def committed(value, what, equivalents=()):
             for _ in range(8):
                 page.wait_for_timeout(350)
                 active = self.fixture_value(config, section, option)
-                if active == value or (permit_absent and active == ""):
+                if active == value or active in equivalents:
                     return active
             raise RuntimeError(what + ": no expected durable value after confirmed apply; validation=" + str(validation_summary()))
 
@@ -533,10 +542,15 @@ class BrowserChecks:
                 # 0; their GUI removes that option when turned back off. Accept
                 # absence ONLY with subsequent visible reopened default 0, and
                 # restore the original file bytes in finally regardless.
-                allow_absent = (before == original == "0" and option == "verbose" and
-                                config in ("adguardhome", "udpxy"))
-                restored = committed(before, "Restoration", permit_absent=allow_absent)
-                evidence["restored_readback"] = "default omitted" if restored != before else "exact sample value"
+                flag_default = (option == "verbose" and config in ("adguardhome", "udpxy")) or (
+                    config == "upnpd" and option == "log_output")
+                equivalents = ("",) if before == original == "0" and flag_default else ()
+                # Shipped Lucky GUI uses 60 as the delay default and may
+                # explicitly serialize it when the original UCI key was omitted.
+                if config == "lucky" and option == "delay" and before == "" and original == "60":
+                    equivalents = ("60",)
+                restored = committed(before, "Restoration", equivalents=equivalents)
+                evidence["restored_readback"] = "equivalent form default" if restored != before else "exact sample value"
             evidence["phase"] = "reopen restored value"
             reopen(original, "Restoration")
             evidence["phase"] = "verified"
