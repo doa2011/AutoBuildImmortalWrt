@@ -1,0 +1,39 @@
+name: Diagnose SoftEther RPC on the isolated candidate
+on:
+  push:
+    branches: [feature/x86-25.12-softether-diagnostics]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '16685262954'
+          merge-multiple: true
+          path: input
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: '49131881388'
+      - name: Boot exact local image with both guest NICs isolated
+        env:
+          SOURCE_RUN_ID: '49131881388'
+          SOURCE_HEAD_SHA: e6884283ce1aef3e0631ccf172f4ad1b50d08df6
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf
+          bash tests/prepare_x86_acceptance.sh luci
+          python3 -u tests/x86_softether_rpc_diagnostics.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: softether-rpc-diagnostics
+          path: report/
+          if-no-files-found: warn
+          retention-days: 10
