@@ -91,8 +91,11 @@ fi
 # SDK feeds.conf.default belongs to this release and pins the package sources.
 # base supplies target libcap and lua/host, which are not in packages/luci.
 ./scripts/feeds update base luci packages
+# curl/libcurl already come from the exact ImageBuilder repositories. Importing
+# the optional curl source recipe into the SDK redeclares libcurl and results
+# in PACKAGE_libcurl <-> LIBCURL_LDAP during Kconfig generation.
 ./scripts/feeds install libcap lua openssl-util coreutils luci-base luci-compat firewall4 kmod-nft-fullcone \
-    softethervpn-server rpcd libubox luci-mod-system jq curl ca-bundle coreutils-timeout
+    softethervpn-server rpcd libubox luci-mod-system jq ca-bundle coreutils-timeout
 test -f package/feeds/base/libcap/Makefile || {
     echo "SDK base feed did not install target libcap" >&2
     exit 1
@@ -102,7 +105,15 @@ test -f package/feeds/base/libcap/Makefile || {
     printf 'CONFIG_PACKAGE_%s=m\n' "${requested[@]}"
     if (( build_advanced )); then printf '%s\n' 'CONFIG_LUCI_LANG_zh_Hans=y'; fi
 } >> .config
-make defconfig
+make defconfig 2>&1 | tee "$work/defconfig.log"
+if grep -qi 'recursive dependency detected' "$work/defconfig.log"; then
+    echo "SDK Kconfig is inconsistent" >&2
+    exit 1
+fi
+for name in "${requested[@]}"; do
+    grep -Fxq -e "CONFIG_PACKAGE_${name}=m" -e "CONFIG_PACKAGE_${name}=y" .config ||
+        { echo "SDK did not select required package $name" >&2; exit 1; }
+done
 make -j"${BUILD_JOBS:-2}" "${targets[@]}" V=s
 
 record_apk() {
